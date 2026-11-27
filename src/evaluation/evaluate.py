@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import inspect
 import json
 import math
@@ -18,6 +19,7 @@ from src.evaluation.metrics import (
     compute_sentence_diagnostics,
     compute_text_fertility,
 )
+from src.models.decoding import beam_search_decode
 from src.utils.config import EvaluationConfig, InferMode
 
 
@@ -144,7 +146,58 @@ def _extract_logits(output: Any) -> torch.Tensor:
     return output
 
 
-@torch.no_grad()
+def _supports_fast_beam_search(model: Any) -> bool:
+    """Return True if model implements encode() and decode_step() for batched decoding."""
+    return callable(getattr(model, "encode", None)) and callable(
+        getattr(model, "decode_step", None)
+    )
+
+
+def _trim_decoded_sequence(
+    seq: list[int],
+    bos_id: int,
+    eos_id: int,
+    pad_id: int,
+) -> list[int]:
+    """Strip leading <bos> and truncate at first <eos> or <pad>."""
+    if seq and seq[0] == bos_id:
+        seq = seq[1:]
+    if eos_id in seq:
+        seq = seq[: seq.index(eos_id)]
+    if pad_id != eos_id and pad_id in seq:
+        seq = seq[: seq.index(pad_id)]
+    return seq
+
+
+def _resolve_autocast_context(
+    device: torch.device,
+    amp_dtype: torch.dtype | None = None,
+) -> Any:
+    """Return an autocast context on CUDA and a no-op context on CPU."""
+    if device.type != "cuda":
+        return nullcontext()
+    if amp_dtype is None:
+        amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    return torch.amp.autocast("cuda", dtype=amp_dtype)
+
+
+def _build_padded_src_batch(
+    batch_seqs: list[list[int]],
+    pad_id: int,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pad a batch of source token ID lists on CPU and transfer once to device."""
+    max_src_len = max(1, max(len(seq) for seq in batch_seqs))
+    src_cpu = torch.full((len(batch_seqs), max_src_len), pad_id, dtype=torch.long)
+    for row_idx, seq in enumerate(batch_seqs):
+        if seq:
+            src_cpu[row_idx, : len(seq)] = torch.tensor(seq, dtype=torch.long)
+    src_tensor = src_cpu.to(device, non_blocking=(device.type == "cuda"))
+    src_key_padding_mask = src_tensor.eq(pad_id)
+    return src_tensor, src_key_padding_mask
+
+
+@torch.inference_mode()
 def _beam_search_decode(
     model: Any,
     src_ids: list[int],
@@ -283,6 +336,7 @@ def evaluate_condition(
     metrics_path: str | Path | None = None,
     eval_id: str | None = None,
     strict_nfc_roundtrip: bool = True,
+    amp_dtype: torch.dtype | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Evaluate a trained model under canonical or perturbed inference tokenization.
 
@@ -299,16 +353,23 @@ def evaluate_condition(
         metrics_path: Optional explicit path for JSON metrics export.
         eval_id: Optional evaluation run identifier used to derive default export paths.
         strict_nfc_roundtrip: Whether to raise ValueError on NFC round-trip mismatch.
+        amp_dtype: Optional CUDA autocast dtype (defaults to bfloat16 if supported else float16).
 
     Returns:
         Tuple of ``(summary_metrics_dict, prediction_records_list)``.
     """
+    if eval_cfg.beam_width < 1:
+        raise ValueError(f"beam_width must be >= 1, got {eval_cfg.beam_width}.")
+    if eval_cfg.max_decode_len < 1:
+        raise ValueError(f"max_decode_len must be >= 1, got {eval_cfg.max_decode_len}.")
+
     pairs = _normalize_test_pairs(test_pairs)
+    device_obj = torch.device(device)
 
     if hasattr(model, "eval"):
         model.eval()
     if hasattr(model, "to"):
-        model.to(device)
+        model.to(device_obj)
 
     pad_id = _get_special_token_id(tokenizer, "pad", "<pad>", 0)
     bos_id = _get_special_token_id(tokenizer, "bos", "<bos>", 1)
@@ -319,7 +380,7 @@ def evaluate_condition(
 
     src_texts: list[str] = []
     ref_texts: list[str] = []
-    hyp_texts: list[str] = []
+    src_id_lists: list[list[int]] = []
     src_token_counts: list[int] = []
     sample_ids: list[str | int] = []
     roundtrip_passes = 0
@@ -342,26 +403,66 @@ def evaluate_condition(
         ):
             roundtrip_passes += 1
 
-        hyp_ids = _beam_search_decode(
-            model=model,
-            src_ids=src_ids,
-            bos_id=bos_id,
-            eos_id=eos_id,
-            pad_id=pad_id,
-            beam_width=eval_cfg.beam_width,
-            length_penalty=eval_cfg.length_penalty,
-            max_decode_len=eval_cfg.max_decode_len,
-            device=device,
-        )
-        hyp_nfc = _normalize_nfc(
-            _decode_ids(tokenizer, hyp_ids, special_ids, skip_special_tokens=True)
-        )
-
         sample_ids.append(sample_id)
         src_texts.append(src_nfc)
         ref_texts.append(ref_nfc)
-        hyp_texts.append(hyp_nfc)
+        src_id_lists.append(src_ids)
         src_token_counts.append(len(src_ids))
+
+    num_samples = len(pairs)
+    batch_size = max(1, int(eval_cfg.batch_size))
+    # Sort by source length to minimize padding waste, then restore original order.
+    sorted_indices = sorted(range(num_samples), key=lambda i: len(src_id_lists[i]))
+    hyp_id_lists: list[list[int]] = [[] for _ in range(num_samples)]
+
+    use_fast_decode = _supports_fast_beam_search(model)
+    autocast_ctx = _resolve_autocast_context(device_obj, amp_dtype=amp_dtype)
+
+    with torch.inference_mode(), autocast_ctx:
+        if use_fast_decode:
+            for start in range(0, num_samples, batch_size):
+                batch_indices = sorted_indices[start : start + batch_size]
+                batch_seqs = [src_id_lists[i] for i in batch_indices]
+                src_tensor, src_key_padding_mask = _build_padded_src_batch(
+                    batch_seqs, pad_id=pad_id, device=device_obj
+                )
+                decoded_batch = beam_search_decode(
+                    model=model,
+                    src=src_tensor,
+                    src_key_padding_mask=src_key_padding_mask,
+                    bos_id=bos_id,
+                    eos_id=eos_id,
+                    pad_id=pad_id,
+                    beam_width=eval_cfg.beam_width,
+                    length_penalty=eval_cfg.length_penalty,
+                    max_len=eval_cfg.max_decode_len,
+                )
+                # Single CPU-GPU sync per batch.
+                decoded_rows = decoded_batch.detach().cpu().tolist()
+                for orig_idx, row_ids in zip(batch_indices, decoded_rows):
+                    hyp_id_lists[orig_idx] = _trim_decoded_sequence(
+                        row_ids, bos_id=bos_id, eos_id=eos_id, pad_id=pad_id
+                    )
+        else:
+            for orig_idx in sorted_indices:
+                hyp_id_lists[orig_idx] = _beam_search_decode(
+                    model=model,
+                    src_ids=src_id_lists[orig_idx],
+                    bos_id=bos_id,
+                    eos_id=eos_id,
+                    pad_id=pad_id,
+                    beam_width=eval_cfg.beam_width,
+                    length_penalty=eval_cfg.length_penalty,
+                    max_decode_len=eval_cfg.max_decode_len,
+                    device=device_obj,
+                )
+
+    hyp_texts = [
+        _normalize_nfc(
+            _decode_ids(tokenizer, hyp_ids, special_ids, skip_special_tokens=True)
+        )
+        for hyp_ids in hyp_id_lists
+    ]
 
     bleu_res = compute_corpus_bleu(hyp_texts, ref_texts)
     chrfpp_res = compute_corpus_chrfpp(hyp_texts, ref_texts)

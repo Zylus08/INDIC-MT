@@ -352,3 +352,233 @@ def test_checkpoint_reuse_ac_and_bd(
 
     run_scheduler.main(["--config", str(cfg_path), "--execute", "--eval-only"])
     assert eval_launched == [by_cond["A"]["eval_id"], by_cond["C"]["eval_id"]]
+
+
+def test_order_train_first_vs_eval_first(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg, cfg_path = _make_test_config(tmp_path, max_steps=4)
+    manifest = generate_experiment_manifest(cfg)
+    train_runs = manifest["training_runs"]
+    eval_runs = manifest["evaluation_runs"]
+    by_cond = {e["condition"]: e for e in eval_runs}
+
+    # Complete only canonical training (reused by eval A & C); bpe_dropout is pending
+    canonical_train = next(r for r in train_runs if r["train_mode"] == "canonical")
+    bpe_train = next(r for r in train_runs if r["train_mode"] == "bpe_dropout")
+    _write_complete_train(canonical_train, max_steps=4)
+
+    monkeypatch.setattr(run_scheduler.torch.cuda, "is_available", lambda: False)
+    launched_eval_first: list[tuple[str, str]] = []
+
+    def _fake_run_eval_first(cmd: list[str], check: bool = True) -> SimpleNamespace:
+        mode = cmd[cmd.index("--mode") + 1]
+        run_id = cmd[cmd.index("--id") + 1]
+        launched_eval_first.append((mode, run_id))
+        if mode == "train":
+            spec = next(r for r in train_runs if r["run_id"] == run_id)
+            _write_complete_train(spec, cfg.training.max_steps)
+        else:
+            spec = next(e for e in eval_runs if e["eval_id"] == run_id)
+            _write_complete_eval(spec)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(run_scheduler.subprocess, "run", _fake_run_eval_first)
+
+    run_scheduler.main(
+        ["--config", str(cfg_path), "--execute", "--allow-cpu", "--order", "eval-first"]
+    )
+    assert launched_eval_first == [
+        ("eval", by_cond["A"]["eval_id"]),
+        ("eval", by_cond["C"]["eval_id"]),
+        ("train", bpe_train["run_id"]),
+        ("eval", by_cond["B"]["eval_id"]),
+        ("eval", by_cond["D"]["eval_id"]),
+    ]
+
+    # Reset evals and bpe_dropout training to verify train-first order
+    for e in eval_runs:
+        Path(e["prediction_path"]).unlink(missing_ok=True)
+        Path(e["metrics_path"]).unlink(missing_ok=True)
+    for p in Path(bpe_train["checkpoint_dir"]).glob("*"):
+        p.unlink()
+
+    launched_train_first: list[tuple[str, str]] = []
+
+    def _fake_run_train_first(cmd: list[str], check: bool = True) -> SimpleNamespace:
+        mode = cmd[cmd.index("--mode") + 1]
+        run_id = cmd[cmd.index("--id") + 1]
+        launched_train_first.append((mode, run_id))
+        if mode == "train":
+            spec = next(r for r in train_runs if r["run_id"] == run_id)
+            _write_complete_train(spec, cfg.training.max_steps)
+        else:
+            spec = next(e for e in eval_runs if e["eval_id"] == run_id)
+            _write_complete_eval(spec)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(run_scheduler.subprocess, "run", _fake_run_train_first)
+
+    run_scheduler.main(
+        ["--config", str(cfg_path), "--execute", "--allow-cpu", "--order", "train-first"]
+    )
+    assert launched_train_first[0] == ("train", bpe_train["run_id"])
+    assert [m for m, _ in launched_train_first] == ["train", "eval", "eval", "eval", "eval"]
+
+
+def test_vocab_sizes_and_languages_filter(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg, _ = _make_test_config(tmp_path, max_steps=4)
+    cfg.data.languages = ["hi", "ta"]
+    cfg.tokenizer.vocab_sizes = [8000, 16000]
+    cfg_path = tmp_path / "multi_filter.yaml"
+    save_config(cfg, cfg_path)
+
+    manifest = generate_experiment_manifest(cfg)
+    monkeypatch.setattr(run_scheduler.torch.cuda, "is_available", lambda: False)
+    launched: list[tuple[str, str]] = []
+
+    def _fake_run(cmd: list[str], check: bool = True) -> SimpleNamespace:
+        mode = cmd[cmd.index("--mode") + 1]
+        run_id = cmd[cmd.index("--id") + 1]
+        launched.append((mode, run_id))
+        if mode == "train":
+            spec = next(r for r in manifest["training_runs"] if r["run_id"] == run_id)
+            _write_complete_train(spec, cfg.training.max_steps)
+        else:
+            spec = next(e for e in manifest["evaluation_runs"] if e["eval_id"] == run_id)
+            _write_complete_eval(spec)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(run_scheduler.subprocess, "run", _fake_run)
+
+    run_scheduler.main(
+        [
+            "--config",
+            str(cfg_path),
+            "--execute",
+            "--allow-cpu",
+            "--languages",
+            "ta",
+            "--vocab-sizes",
+            "16000",
+        ]
+    )
+    assert len(launched) == 6  # 2 train runs + 4 eval runs for ta_v16000
+    assert all("_ta_v16000_" in run_id for _, run_id in launched)
+
+
+def test_eta_and_token_accounting(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cfg, cfg_path = _make_test_config(tmp_path, max_steps=10)
+    cfg.training.batch_tokens = 100
+    cfg.training.grad_accum_steps = 2
+    save_config(cfg, cfg_path)
+
+    manifest = generate_experiment_manifest(cfg)
+    train_runs = manifest["training_runs"]
+
+    # Run 0: train_log.jsonl has step=4 (no explicit tokens -> 4 * 100 * 2 = 800)
+    ckpt0 = Path(train_runs[0]["checkpoint_dir"])
+    ckpt0.mkdir(parents=True, exist_ok=True)
+    (ckpt0 / "train_log.jsonl").write_text(
+        json.dumps({"event": "train", "step": 4, "loss": 1.5}) + "\n",
+        encoding="utf-8",
+    )
+
+    # Run 1: last.pt has step=6 and explicit actual_tokens=1500
+    ckpt1 = Path(train_runs[1]["checkpoint_dir"])
+    ckpt1.mkdir(parents=True, exist_ok=True)
+    torch.save({"step": 6, "actual_tokens": 1500}, ckpt1 / "last.pt")
+
+    # Test pilot_qualification.json throughput source
+    manifests_dir = Path(cfg.manifests_dir)
+    manifests_dir.mkdir(parents=True, exist_ok=True)
+    qual_path = manifests_dir / "pilot_qualification.json"
+    qual_path.write_text(
+        json.dumps(
+            {
+                "throughput": {"mean_tokens_per_sec": 5000.0},
+                "evaluation_throughput_flores_dev_100": {"est_full_devtest_1012_sec": 3600.0},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    run_scheduler.main(["--config", str(cfg_path)])
+    out_qual = capsys.readouterr().out
+    assert "actual_steps=10/20" in out_qual
+    assert "actual_tokens=2,300" in out_qual
+    assert "from pilot_qualification.json" in out_qual
+    assert "throughput=5000.0 tok/s" in out_qual
+    assert "eval ~4.00h" in out_qual
+
+    # Remove pilot_qualification.json and test gpu_benchmark.json throughput source
+    qual_path.unlink()
+    bench_path = manifests_dir / "gpu_benchmark.json"
+    bench_path.write_text(
+        json.dumps(
+            {
+                "throughput_results": [
+                    {"precision": "fp32", "token_budget": 100, "status": "ok", "tokens_per_sec": 2500.0},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    run_scheduler.main(["--config", str(cfg_path)])
+    out_bench = capsys.readouterr().out
+    assert "from gpu_benchmark.json" in out_bench
+    assert "throughput=2500.0 tok/s" in out_bench
+
+
+def test_pilot_vs_full_isolation_checks(tmp_path: Path) -> None:
+    full_cfg, _ = _make_test_config(tmp_path, max_steps=4)
+    full_cfg.name = "full"
+    full_manifest = generate_experiment_manifest(full_cfg)
+
+    # Valid full manifest passes
+    run_scheduler.validate_experiment_isolation(
+        full_cfg, full_manifest["training_runs"], full_manifest["evaluation_runs"]
+    )
+
+    # Contaminated run_id
+    bad_train = [dict(full_manifest["training_runs"][0])]
+    bad_train[0]["run_id"] = "pilot_hi_v8000_canonical_s42"
+    with pytest.raises(ValueError, match="Isolation violation"):
+        run_scheduler.validate_experiment_isolation(full_cfg, bad_train, [])
+
+    # Contaminated checkpoint_dir
+    bad_ckpt = [dict(full_manifest["training_runs"][0])]
+    bad_ckpt[0]["checkpoint_dir"] = str(Path(full_cfg.training.checkpoint_dir) / "pilot_hi_v8000_canonical_s42")
+    with pytest.raises(ValueError, match="Isolation violation"):
+        run_scheduler.validate_experiment_isolation(full_cfg, bad_ckpt, [])
+
+    # Contaminated tokenizer_dir
+    bad_tok = [dict(full_manifest["training_runs"][0])]
+    bad_tok[0]["tokenizer_dir"] = str(Path(full_cfg.tokenizer.output_dir) / "pilot" / "hi" / "v8000")
+    with pytest.raises(ValueError, match="Isolation violation"):
+        run_scheduler.validate_experiment_isolation(full_cfg, bad_tok, [])
+
+    # Contaminated eval checkpoint_path
+    bad_eval = [dict(full_manifest["evaluation_runs"][0])]
+    bad_eval[0]["checkpoint_path"] = str(
+        Path(full_cfg.training.checkpoint_dir) / "pilot_hi_v8000_canonical_s42" / "best.pt"
+    )
+    with pytest.raises(ValueError, match="Isolation violation"):
+        run_scheduler.validate_experiment_isolation(full_cfg, [], bad_eval)
+
+    # Contaminated pilot referencing full
+    pilot_cfg, _ = _make_test_config(tmp_path, max_steps=4)
+    pilot_cfg.name = "pilot"
+    pilot_manifest = generate_experiment_manifest(pilot_cfg)
+    bad_pilot_data = [dict(pilot_manifest["training_runs"][0])]
+    bad_pilot_data[0]["data_dir"] = str(Path(pilot_cfg.data.processed_dir) / "full" / "hi")
+    with pytest.raises(ValueError, match="Isolation violation"):
+        run_scheduler.validate_experiment_isolation(pilot_cfg, bad_pilot_data, [])
+

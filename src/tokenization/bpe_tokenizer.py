@@ -20,6 +20,9 @@ from tokenizers import Tokenizer, decoders, models, normalizers, pre_tokenizers,
 from src.utils.config import TokenizerConfig
 
 
+_BYTE_TOKENS: list[str] = [f"<0x{b:02X}>" for b in range(256)]
+
+
 def _load_merges(merges_path: Path) -> dict[tuple[str, str], int]:
     """Load BPE merge rules from a HuggingFace ``merges.txt`` file."""
     merges: dict[tuple[str, str], int] = {}
@@ -41,11 +44,21 @@ def _bpe_encode_word(
     merges: dict[tuple[str, str], int],
     dropout_p: float = 0.0,
     rng: random.Random | None = None,
+    vocab: dict[str, int] | None = None,
+    byte_fallback: bool = False,
 ) -> list[str]:
     """Encode a single pre-tokenized word using BPE (optionally with BPE-dropout)."""
     if not word:
         return []
-    symbols = list(word)
+    if byte_fallback and vocab is not None:
+        symbols: list[str] = []
+        for ch in word:
+            if ch in vocab:
+                symbols.append(ch)
+            else:
+                symbols.extend(f"<0x{b:02X}>" for b in ch.encode("utf-8"))
+    else:
+        symbols = list(word)
     if len(symbols) <= 1:
         return symbols
 
@@ -81,6 +94,14 @@ def _bpe_encode_word(
     return symbols
 
 
+def _build_decoder(byte_fallback: bool, prepend_scheme: str) -> decoders.Decoder:
+    """Build the HF decoder matching the tokenizer's Metaspace and byte-fallback settings."""
+    metaspace_dec = decoders.Metaspace(prepend_scheme=prepend_scheme)
+    if byte_fallback:
+        return decoders.Sequence([decoders.ByteFallback(), metaspace_dec])
+    return metaspace_dec
+
+
 def train_bpe_tokenizer(
     texts: Iterable[str],
     vocab_size: int,
@@ -88,6 +109,10 @@ def train_bpe_tokenizer(
     cfg: TokenizerConfig,
 ) -> Path:
     """Train a shared source+target BPE tokenizer on NFC-normalized text.
+
+    Enables UTF-8 byte fallback (``<0x00>``..``<0xFF>``) and
+    ``Metaspace(prepend_scheme="never")`` so arbitrary Unicode text and
+    leading whitespace round-trip to NFC without ``<unk>`` tokens.
 
     Saves ``vocab.json``, ``merges.txt``, ``tokenizer.json``, and ``meta.json``
     inside ``output_dir``.
@@ -97,14 +122,17 @@ def train_bpe_tokenizer(
 
     special_tokens = list(cfg.special_tokens)
     unk_token = "<unk>" if "<unk>" in special_tokens else special_tokens[-1]
+    prepend_scheme = "never"
 
-    tokenizer = Tokenizer(models.BPE(unk_token=unk_token))
+    tokenizer = Tokenizer(models.BPE(unk_token=unk_token, byte_fallback=True))
     tokenizer.normalizer = normalizers.NFC()
-    tokenizer.pre_tokenizer = pre_tokenizers.Metaspace()
-    tokenizer.decoder = decoders.Metaspace()
+    tokenizer.pre_tokenizer = pre_tokenizers.Metaspace(prepend_scheme=prepend_scheme)
+    tokenizer.decoder = _build_decoder(byte_fallback=True, prepend_scheme=prepend_scheme)
 
+    # Reserve 256 slots for UTF-8 byte fallback tokens so final vocab_size <= requested vocab_size.
+    trainer_vocab_size = max(vocab_size - len(_BYTE_TOKENS), len(special_tokens))
     trainer = trainers.BpeTrainer(
-        vocab_size=vocab_size,
+        vocab_size=trainer_vocab_size,
         min_frequency=cfg.min_frequency,
         special_tokens=special_tokens,
     )
@@ -113,11 +141,39 @@ def train_bpe_tokenizer(
     tokenizer.train_from_iterator(normalized_iter, trainer=trainer)
 
     tokenizer.model.save(str(out_path))
-    tokenizer.save(str(out_path / "tokenizer.json"))
+    vocab_path = out_path / "vocab.json"
+    merges_path = out_path / "merges.txt"
+
+    with open(vocab_path, "r", encoding="utf-8") as f:
+        vocab: dict[str, int] = json.load(f)
+    for byte_tok in _BYTE_TOKENS:
+        if byte_tok not in vocab:
+            vocab[byte_tok] = len(vocab)
+    with open(vocab_path, "w", encoding="utf-8") as f:
+        json.dump(vocab, f, ensure_ascii=False)
+
+    bpe_vocab, bpe_merges = models.BPE.read_file(str(vocab_path), str(merges_path))
+    final_tokenizer = Tokenizer(
+        models.BPE(
+            vocab=bpe_vocab,
+            merges=bpe_merges,
+            unk_token=unk_token,
+            byte_fallback=True,
+        )
+    )
+    final_tokenizer.normalizer = normalizers.NFC()
+    final_tokenizer.pre_tokenizer = pre_tokenizers.Metaspace(
+        prepend_scheme=prepend_scheme
+    )
+    final_tokenizer.decoder = _build_decoder(
+        byte_fallback=True, prepend_scheme=prepend_scheme
+    )
+    final_tokenizer.add_special_tokens(special_tokens)
+    final_tokenizer.save(str(out_path / "tokenizer.json"))
 
     meta = {
         "requested_vocab_size": vocab_size,
-        "actual_vocab_size": tokenizer.get_vocab_size(),
+        "actual_vocab_size": final_tokenizer.get_vocab_size(),
         "special_tokens": special_tokens,
         "unk_token": unk_token,
         "min_frequency": cfg.min_frequency,
@@ -126,6 +182,8 @@ def train_bpe_tokenizer(
         "shared_vocab": cfg.shared_vocab,
         "normalization": "NFC",
         "pre_tokenizer": "Metaspace",
+        "prepend_scheme": prepend_scheme,
+        "byte_fallback": True,
     }
     with open(out_path / "meta.json", "w", encoding="utf-8") as f:
         json.dump(meta, f, indent=2)
@@ -163,6 +221,12 @@ class SubwordTokenizer:
             "special_tokens", ["<pad>", "<bos>", "<eos>", "<unk>"]
         )
         self.unk_token: str = self.meta.get("unk_token", "<unk>")
+        self.byte_fallback: bool = self.meta.get(
+            "byte_fallback", "<0x00>" in self.vocab
+        )
+        self.prepend_scheme: str = self.meta.get(
+            "prepend_scheme", "never" if self.byte_fallback else "always"
+        )
 
         if tokenizer_json_path.exists():
             self._canonical_tokenizer = Tokenizer.from_file(str(tokenizer_json_path))
@@ -171,11 +235,21 @@ class SubwordTokenizer:
                 str(vocab_path), str(merges_path)
             )
             tok = Tokenizer(
-                models.BPE(vocab=bpe_vocab, merges=bpe_merges, unk_token=self.unk_token)
+                models.BPE(
+                    vocab=bpe_vocab,
+                    merges=bpe_merges,
+                    unk_token=self.unk_token,
+                    byte_fallback=self.byte_fallback,
+                )
             )
             tok.normalizer = normalizers.NFC()
-            tok.pre_tokenizer = pre_tokenizers.Metaspace()
-            tok.decoder = decoders.Metaspace()
+            tok.pre_tokenizer = pre_tokenizers.Metaspace(
+                prepend_scheme=self.prepend_scheme
+            )
+            tok.decoder = _build_decoder(
+                byte_fallback=self.byte_fallback, prepend_scheme=self.prepend_scheme
+            )
+            tok.add_special_tokens(self.special_tokens)
             self._canonical_tokenizer = tok
 
         self._hf_vocab, self._hf_merges = models.BPE.read_file(
@@ -212,11 +286,17 @@ class SubwordTokenizer:
                     merges=self._hf_merges,
                     dropout=dropout_p,
                     unk_token=self.unk_token,
+                    byte_fallback=self.byte_fallback,
                 )
             )
             tok.normalizer = normalizers.NFC()
-            tok.pre_tokenizer = pre_tokenizers.Metaspace()
-            tok.decoder = decoders.Metaspace()
+            tok.pre_tokenizer = pre_tokenizers.Metaspace(
+                prepend_scheme=self.prepend_scheme
+            )
+            tok.decoder = _build_decoder(
+                byte_fallback=self.byte_fallback, prepend_scheme=self.prepend_scheme
+            )
+            tok.add_special_tokens(self.special_tokens)
             self._dropout_tokenizers[dropout_p] = tok
         return self._dropout_tokenizers[dropout_p]
 
@@ -243,6 +323,8 @@ class SubwordTokenizer:
                     merges=self.merges,
                     dropout_p=dropout_p,
                     rng=rng,
+                    vocab=self.vocab,
+                    byte_fallback=self.byte_fallback,
                 )
             )
         return pieces

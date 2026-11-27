@@ -72,6 +72,23 @@ Command executed (`configs/full.yaml`, `vocab_size=16000`, `seq_len=64`, `warmup
   - **`fp32`**: OOMs at `token_budget=10240` (`batch_size=160`, tried to allocate `626.00 MiB` on top of `3.35 GiB` allocated). Safe ceiling is `8192` (`3,270.72 MB` allocated / `3,836.00 MB` reserved).
   - **`fp16` / `bf16`**: Succeeds at `token_budget=10240` (`3,196.07 MB` allocated / `3,874.00 MB` reserved for `fp16` at `43,628.26 tok/s`; `3,196.06 MB` allocated / `3,876.00 MB` reserved for `bf16` at `42,856.33 tok/s`) and OOMs at `token_budget=12288` (`batch_size=192`, tried to allocate `750.00 MiB`).
 
+### Authentic-Data Training Benchmark (60 Steps + FLORES `dev` + Checkpoint Save)
+
+Measured end-to-end on `data/processed/full/{lang}/train.jsonl` (`100,000` pairs) with 1 FLORES `dev` validation check (`997` pairs) at step 60 and atomic `last.pt` checkpoint save (`artifacts/manifests/training_benchmark.json`):
+
+| Config / Run | Precision | `batch_tokens` × `grad_accum` (`max_sent`) | End-to-End `tok/s` | Train-Only `tok/s` | `steps/s` | Peak Alloc (MB) | Peak Reserved (MB) | Optim State (MB) | OOM Recoveries | `val_loss` (Step 60) | Finite Losses |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `hi` `v8000` `canonical` | `bf16` | `8192 × 1` (`128`) | `15,568.63` | `17,720.70` | `4.6520` | `1,679.07` | `2,504.00` | `57.82` | `0` | `8.540785` | `true` |
+| `hi` `v16000` `bpe_dropout` | `bf16` | `8192 × 1` (`128`) | `17,973.47` | `20,277.97` | `4.4908` | `2,555.87` | `2,704.00` | `73.45` | `5` | `9.297708` | `true` |
+| `ta` `v16000` `canonical` | `bf16` | `8192 × 1` (`128`) | `12,046.46` | `16,106.48` | `5.9990` | `2,554.32` | `2,606.00` | `73.45` | `1` | `9.634266` | `true` |
+| `hi` `v16000` `canonical` | `fp16` | `4096 × 2` (`64`) | `13,495.54` | `16,231.18` | `4.2098` | `1,392.06` | `1,662.00` | `73.45` | `0` | `9.184905` | `true` |
+| `hi` `v16000` `canonical` | `fp32` | `4096 × 2` (`64`) | `11,032.63` | `13,627.79` | `3.4415` | `1,727.26` | `2,008.00` | `73.45` | `0` | `9.184907` | `true` |
+
+Key findings on authentic Samanantar + FLORES `dev` data:
+- **`fp16@4096×2` vs. `fp32@4096×2` (`hi` `v16000` `canonical`)**: `fp16` is **1.22x faster** end-to-end (`13,495.54` vs. `11,032.63 tok/s`), uses **335.20 MB less peak allocated VRAM** (`1,392.06` vs. `1,727.26 MB`), has zero OOM recoveries, and matches `fp32` validation loss (`9.184905` vs. `9.184907`).
+- **`bf16@8192×1` on `v16000`**: Achieves higher peak throughput (`17,973.47 tok/s` end-to-end on `hi` `v16000` `bpe_dropout`, **1.33x faster** than `fp16@4096×2`), but dynamic-length batches with `v16000` output logits approach the 4 GB VRAM ceiling (`2,555.87 MB` allocated / `2,704.00 MB` reserved) and trigger `Trainer` OOM recovery (`5` splits on `hi` `bpe_dropout`, `1` split on `ta` `canonical`).
+- **Controlled OOM Recovery (`Trainer._run_microbatch_with_oom_recovery`)**: When a micro-batch of size `B > 1` hits `torch.cuda.OutOfMemoryError`, `Trainer` releases failed autograd/traceback references, clears the CUDA cache, logs an `oom_recovery` event + `RuntimeWarning`, splits the micro-batch into `(B // 2, B - B // 2)`, and scales each sub-batch's loss by `1 / (grad_accum_steps * split_divisor)` to preserve the exact effective gradient and token budget per optimizer step (re-raising if `B <= 1`).
+
 ---
 
 ## 2. Safe Batch Sizes, Token Budgets & Compute Feasibility Gate

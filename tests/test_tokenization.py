@@ -221,3 +221,39 @@ def test_invalid_dropout_raises(trained_tokenizer: SubwordTokenizer) -> None:
         trained_tokenizer.encode("hello", dropout_p=-0.1)
     with pytest.raises(ValueError):
         trained_tokenizer.encode("hello", dropout_p=1.5)
+
+
+def test_byte_fallback_zero_unk_and_whitespace_roundtrip(
+    trained_tokenizer: SubwordTokenizer,
+) -> None:
+    """OOV Unicode characters and leading/multiple spaces must produce 0 <unk> and exact NFC round-trip."""
+    edge_cases = [
+        " leading space in English",
+        "  two leading spaces and trailing ",
+        "   मशीन अनुवाद में अग्रणी स्थान",
+        "OOV symbols: € — ñ © ™ ° ± × ÷ 🚀 日本語",
+        "மாதிரி € — தமிழ் © 100%",
+        "নমুনা € — বাংলা ™ 2026",
+        unicodedata.normalize("NFD", " café € — বাংলায়"),
+    ]
+
+    for text in edge_cases:
+        expected_nfc = unicodedata.normalize("NFC", text)
+
+        canon_ids = trained_tokenizer.encode(text, dropout_p=0.0)
+        assert trained_tokenizer.unk_id not in canon_ids
+        assert trained_tokenizer.decode(canon_ids, skip_special_tokens=True) == expected_nfc
+
+        seeded_ids = trained_tokenizer.encode(text, dropout_p=0.1, seed=42)
+        assert trained_tokenizer.unk_id not in seeded_ids
+        assert trained_tokenizer.decode(seeded_ids, skip_special_tokens=True) == expected_nfc
+
+        hf_ids = trained_tokenizer.encode(text, dropout_p=0.1, seed=None)
+        assert trained_tokenizer.unk_id not in hf_ids
+        assert trained_tokenizer.decode(hf_ids, skip_special_tokens=True) == expected_nfc
+
+    perturbed = generate_perturbed_corpus(
+        edge_cases, trained_tokenizer, dropout_p=0.1, seed=42
+    )
+    assert len(perturbed) == len(edge_cases)
+    assert all(trained_tokenizer.unk_id not in seq for seq in perturbed)

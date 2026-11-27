@@ -13,7 +13,7 @@ def _length_penalty(length: int, alpha: float) -> float:
     return ((5.0 + float(length)) / 6.0) ** alpha
 
 
-@torch.no_grad()
+@torch.inference_mode()
 def greedy_decode(
     model: Seq2SeqTransformer,
     src: torch.Tensor,
@@ -71,7 +71,95 @@ def greedy_decode(
         model.train(was_training)
 
 
-@torch.no_grad()
+def _update_beam_step(
+    beams: torch.Tensor,
+    top_scores: torch.Tensor,
+    top_indices: torch.Tensor,
+    vocab_size: int,
+    beam_width: int,
+    eos_id: int,
+    length_penalty: float,
+    effective_max_len: int,
+    best_finished_score: torch.Tensor,
+    best_finished_len: torch.Tensor,
+    best_finished_seq: torch.Tensor,
+    finished_count: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Select next active beams and update best finished hypotheses on-device."""
+    batch_size, _, cur_len = beams.shape
+    new_len = cur_len + 1
+    device = beams.device
+
+    tok_ids = top_indices % vocab_size
+    is_valid = top_scores > float("-inf")
+    is_eos = tok_ids == eos_id
+    is_active = is_valid & (~is_eos)
+    active_cumsum = is_active.cumsum(dim=-1)
+
+    # Match sequential top-2K scan that stops once `beam_width` active beams are found.
+    keep_eos = is_valid & is_eos & (active_cumsum < beam_width)
+    keep_active = is_active & (active_cumsum <= beam_width)
+
+    finished_count.add_(keep_eos.sum(dim=-1))
+
+    lp_new = _length_penalty(new_len, length_penalty)
+    eos_norm_scores = torch.where(keep_eos, top_scores / lp_new, float("-inf"))
+    step_best_eos_score, step_best_eos_pos = eos_norm_scores.max(dim=-1)
+    improved = step_best_eos_score > best_finished_score
+
+    best_finished_score.copy_(
+        torch.where(improved, step_best_eos_score, best_finished_score)
+    )
+    best_finished_len.copy_(torch.where(improved, new_len, best_finished_len))
+
+    win_flat_idx = top_indices.gather(1, step_best_eos_pos.unsqueeze(1)).squeeze(1)
+    win_beam_idx = win_flat_idx // vocab_size
+    win_prefix = beams.gather(
+        1, win_beam_idx.view(batch_size, 1, 1).expand(batch_size, 1, cur_len)
+    ).squeeze(1)
+    eos_col = torch.full((batch_size, 1), eos_id, dtype=torch.long, device=device)
+    cand_seq = torch.cat([win_prefix, eos_col], dim=-1)
+    best_finished_seq[:, :new_len] = torch.where(
+        improved.unsqueeze(1), cand_seq, best_finished_seq[:, :new_len]
+    )
+
+    active_scores = torch.where(keep_active, top_scores, float("-inf"))
+    if active_scores.size(1) < beam_width:
+        pad_cols = beam_width - active_scores.size(1)
+        active_scores = F.pad(active_scores, (0, pad_cols), value=float("-inf"))
+        top_indices_padded = F.pad(top_indices, (0, pad_cols), value=0)
+    else:
+        top_indices_padded = top_indices
+
+    next_beam_scores, active_pos = torch.topk(active_scores, k=beam_width, dim=-1)
+    next_flat_indices = top_indices_padded.gather(1, active_pos)
+    next_beam_idx = next_flat_indices // vocab_size
+    next_tok_id = next_flat_indices % vocab_size
+
+    prev_beams = beams.gather(
+        1, next_beam_idx.unsqueeze(-1).expand(batch_size, beam_width, cur_len)
+    )
+    next_beams = torch.cat([prev_beams, next_tok_id.unsqueeze(-1)], dim=-1)
+
+    no_active = next_beam_scores[:, 0] == float("-inf")
+    if length_penalty >= 0.0:
+        upper_bound = next_beam_scores[:, 0] / _length_penalty(
+            effective_max_len, length_penalty
+        )
+        early_stop = (finished_count >= beam_width) & (
+            best_finished_score >= upper_bound
+        )
+        batch_done = no_active | early_stop
+    else:
+        batch_done = no_active
+
+    next_beam_scores = torch.where(
+        batch_done.unsqueeze(1), float("-inf"), next_beam_scores
+    )
+    return next_beams, next_beam_scores, batch_done
+
+
+@torch.inference_mode()
 def beam_search_decode(
     model: Seq2SeqTransformer,
     src: torch.Tensor,
@@ -113,103 +201,124 @@ def beam_search_decode(
         device = src.device
         memory = model.encode(src, src_key_padding_mask=src_key_padding_mask)
 
-        best_sequences: list[torch.Tensor] = []
-
-        for i in range(batch_size):
-            mem_i = memory[i : i + 1]
-            mask_i = (
-                src_key_padding_mask[i : i + 1]
-                if src_key_padding_mask is not None
-                else None
+        if effective_max_len == 1:
+            return torch.full(
+                (batch_size, 1), bos_id, dtype=torch.long, device=device
             )
 
-            beams = torch.full((1, 1), bos_id, dtype=torch.long, device=device)
-            beam_scores = torch.zeros(1, dtype=torch.float32, device=device)
-            finished_hyps: list[tuple[float, torch.Tensor]] = []
-
-            for _ in range(effective_max_len - 1):
-                num_beams = beams.size(0)
-                tgt_mask = create_causal_mask(beams.size(1), device=device)
-                logits = model.decode_step(
-                    tgt_in=beams,
-                    memory=mem_i.expand(num_beams, -1, -1),
-                    memory_key_padding_mask=(
-                        mask_i.expand(num_beams, -1) if mask_i is not None else None
-                    ),
-                    tgt_mask=tgt_mask,
-                )
-
-                log_probs = F.log_softmax(logits[:, -1, :], dim=-1)
-                if pad_id != eos_id and 0 <= pad_id < log_probs.size(-1):
-                    log_probs[:, pad_id] = float("-inf")
-
-                vocab_size = log_probs.size(-1)
-                candidate_scores = beam_scores.unsqueeze(1) + log_probs
-                top_k = min(2 * beam_width, num_beams * vocab_size)
-                top_scores, top_indices = torch.topk(
-                    candidate_scores.reshape(-1), k=top_k
-                )
-
-                next_beams: list[torch.Tensor] = []
-                next_scores: list[float] = []
-
-                for score, flat_idx in zip(top_scores.tolist(), top_indices.tolist()):
-                    if score == float("-inf"):
-                        continue
-                    beam_idx = flat_idx // vocab_size
-                    tok_id = flat_idx % vocab_size
-                    seq = torch.cat(
-                        [
-                            beams[beam_idx],
-                            torch.tensor([tok_id], dtype=torch.long, device=device),
-                        ]
-                    )
-                    if tok_id == eos_id:
-                        norm_score = score / _length_penalty(seq.size(0), length_penalty)
-                        finished_hyps.append((norm_score, seq))
-                    else:
-                        next_beams.append(seq)
-                        next_scores.append(score)
-                        if len(next_beams) >= beam_width:
-                            break
-
-                if not next_beams:
-                    break
-
-                beams = torch.stack(next_beams, dim=0)
-                beam_scores = torch.tensor(
-                    next_scores, dtype=torch.float32, device=device
-                )
-
-                if len(finished_hyps) >= beam_width and length_penalty >= 0.0:
-                    best_finished = max(score for score, _ in finished_hyps)
-                    upper_bound = beam_scores.max().item() / _length_penalty(
-                        effective_max_len, length_penalty
-                    )
-                    if best_finished >= upper_bound:
-                        break
-
-            if finished_hyps:
-                best_seq = max(finished_hyps, key=lambda item: item[0])[1]
-            else:
-                norm_active = beam_scores / _length_penalty(
-                    beams.size(1), length_penalty
-                )
-                best_idx = int(torch.argmax(norm_active).item())
-                best_seq = beams[best_idx]
-
-            best_sequences.append(best_seq)
-
-        max_out_len = max(seq.size(0) for seq in best_sequences)
-        output = torch.full(
-            (batch_size, max_out_len),
+        best_finished_score = torch.full(
+            (batch_size,), float("-inf"), dtype=torch.float32, device=device
+        )
+        best_finished_len = torch.zeros(batch_size, dtype=torch.long, device=device)
+        best_finished_seq = torch.full(
+            (batch_size, effective_max_len),
             pad_id,
             dtype=torch.long,
             device=device,
         )
-        for i, seq in enumerate(best_sequences):
-            output[i, : seq.size(0)] = seq
+        finished_count = torch.zeros(batch_size, dtype=torch.long, device=device)
 
-        return output
+        # Step 0: only 1 beam ([bos_id]) per batch item.
+        beams = torch.full(
+            (batch_size, 1, 1), bos_id, dtype=torch.long, device=device
+        )
+        tgt_mask = create_causal_mask(1, device=device)
+        logits = model.decode_step(
+            tgt_in=beams.squeeze(1),
+            memory=memory,
+            memory_key_padding_mask=src_key_padding_mask,
+            tgt_mask=tgt_mask,
+        )
+        log_probs = F.log_softmax(logits[:, -1, :], dim=-1)
+        vocab_size = log_probs.size(-1)
+        if pad_id != eos_id and 0 <= pad_id < vocab_size:
+            log_probs[:, pad_id] = float("-inf")
+
+        top_k0 = min(2 * beam_width, vocab_size)
+        top_scores0, top_indices0 = torch.topk(log_probs, k=top_k0, dim=-1)
+        beams, beam_scores, batch_done = _update_beam_step(
+            beams=beams,
+            top_scores=top_scores0,
+            top_indices=top_indices0,
+            vocab_size=vocab_size,
+            beam_width=beam_width,
+            eos_id=eos_id,
+            length_penalty=length_penalty,
+            effective_max_len=effective_max_len,
+            best_finished_score=best_finished_score,
+            best_finished_len=best_finished_len,
+            best_finished_seq=best_finished_seq,
+            finished_count=finished_count,
+        )
+
+        if not batch_done.all() and effective_max_len > 2:
+            src_len = memory.size(1)
+            d_model = memory.size(2)
+            memory_exp = (
+                memory.unsqueeze(1)
+                .expand(batch_size, beam_width, src_len, d_model)
+                .reshape(batch_size * beam_width, src_len, d_model)
+            )
+            mask_exp = (
+                src_key_padding_mask.unsqueeze(1)
+                .expand(batch_size, beam_width, src_len)
+                .reshape(batch_size * beam_width, src_len)
+                if src_key_padding_mask is not None
+                else None
+            )
+            top_k = min(2 * beam_width, beam_width * vocab_size)
+
+            for step in range(1, effective_max_len - 1):
+                cur_len = step + 1
+                tgt_mask = create_causal_mask(cur_len, device=device)
+                logits = model.decode_step(
+                    tgt_in=beams.reshape(batch_size * beam_width, cur_len),
+                    memory=memory_exp,
+                    memory_key_padding_mask=mask_exp,
+                    tgt_mask=tgt_mask,
+                )
+                log_probs = F.log_softmax(logits[:, -1, :], dim=-1).view(
+                    batch_size, beam_width, vocab_size
+                )
+                if pad_id != eos_id and 0 <= pad_id < vocab_size:
+                    log_probs[..., pad_id] = float("-inf")
+
+                candidate_scores = beam_scores.unsqueeze(-1) + log_probs
+                top_scores, top_indices = torch.topk(
+                    candidate_scores.reshape(batch_size, -1), k=top_k, dim=-1
+                )
+                beams, beam_scores, batch_done = _update_beam_step(
+                    beams=beams,
+                    top_scores=top_scores,
+                    top_indices=top_indices,
+                    vocab_size=vocab_size,
+                    beam_width=beam_width,
+                    eos_id=eos_id,
+                    length_penalty=length_penalty,
+                    effective_max_len=effective_max_len,
+                    best_finished_score=best_finished_score,
+                    best_finished_len=best_finished_len,
+                    best_finished_seq=best_finished_seq,
+                    finished_count=finished_count,
+                )
+                if batch_done.all():
+                    break
+
+        has_finished = finished_count > 0
+        if has_finished.all():
+            max_out_len = int(best_finished_len.max().item())
+            return best_finished_seq[:, :max_out_len]
+
+        norm_active = beam_scores / _length_penalty(beams.size(-1), length_penalty)
+        best_active_idx = norm_active.argmax(dim=-1)
+        batch_indices = torch.arange(batch_size, device=device)
+        active_best = beams[batch_indices, best_active_idx]
+
+        max_out_len = beams.size(-1)
+        return torch.where(
+            has_finished.unsqueeze(1),
+            best_finished_seq[:, :max_out_len],
+            active_best,
+        )
     finally:
         model.train(was_training)

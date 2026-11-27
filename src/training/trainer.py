@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import gc
 import inspect
 import json
 import math
 import os
 import random
 import time
+import warnings
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -95,6 +97,26 @@ def _restore_rng_state(state: dict[str, Any]) -> None:
             for s in state["cuda"]
         ]
         torch.cuda.set_rng_state_all(cuda_states)
+
+
+def _is_cuda_oom(exc: BaseException) -> bool:
+    """Return True if `exc` represents a CUDA out-of-memory error."""
+    if isinstance(exc, torch.cuda.OutOfMemoryError):
+        return True
+    if isinstance(exc, RuntimeError) and "out of memory" in str(exc).lower():
+        return True
+    return False
+
+
+def _split_batch(
+    batch: dict[str, Tensor],
+) -> tuple[dict[str, Tensor], dict[str, Tensor]]:
+    """Split a collated MT batch along the batch dimension into two halves."""
+    batch_size = int(next(iter(batch.values())).size(0))
+    mid = batch_size // 2
+    first = {k: v[:mid] for k, v in batch.items()}
+    second = {k: v[mid:] for k, v in batch.items()}
+    return first, second
 
 
 def _get_resource_metrics(device: torch.device) -> dict[str, float]:
@@ -392,21 +414,11 @@ class Trainer:
                 batch = self._move_batch(raw_batch)
                 non_pad_tokens = int(batch["tgt_out"].ne(self.pad_id).sum().item())
 
-                with torch.amp.autocast(
-                    device_type=self.device.type,
-                    dtype=self.amp_dtype,
-                    enabled=self.use_amp,
-                ):
-                    logits = self._call_model(batch)
-                    loss = self.criterion(
-                        logits.reshape(-1, logits.size(-1)),
-                        batch["tgt_out"].reshape(-1),
-                    )
-
-                scaled_loss = loss / float(tcfg.grad_accum_steps)
-                self.scaler.scale(scaled_loss).backward()
-
-                accum_loss += float(loss.item())
+                accum_loss += self._run_microbatch_with_oom_recovery(
+                    batch,
+                    grad_accum_steps=tcfg.grad_accum_steps,
+                    can_zero_grad=(micro_step % tcfg.grad_accum_steps == 0),
+                )
                 window_tokens += non_pad_tokens
                 micro_step += 1
 
@@ -484,6 +496,96 @@ class Trainer:
             "best_checkpoint": str(self.checkpoint_dir / "best.pt"),
             "log_path": str(self.log_path),
         }
+
+    def _try_microbatch(
+        self,
+        batch: dict[str, Tensor],
+        *,
+        grad_accum_steps: int,
+        split_divisor: int,
+    ) -> float:
+        """Execute a single forward/backward pass for a micro-batch."""
+        with torch.amp.autocast(
+            device_type=self.device.type,
+            dtype=self.amp_dtype,
+            enabled=self.use_amp,
+        ):
+            logits = self._call_model(batch)
+            loss = self.criterion(
+                logits.reshape(-1, logits.size(-1)),
+                batch["tgt_out"].reshape(-1),
+            )
+        scaled_loss = loss / float(grad_accum_steps * split_divisor)
+        self.scaler.scale(scaled_loss).backward()
+        return float(loss.item()) / float(split_divisor)
+
+    def _run_microbatch_with_oom_recovery(
+        self,
+        batch: dict[str, Tensor],
+        *,
+        grad_accum_steps: int,
+        can_zero_grad: bool = False,
+    ) -> float:
+        """Run forward/backward on a micro-batch, splitting in half on CUDA OOM.
+
+        Preserves the exact effective gradient and token budget per optimizer step
+        by scaling each sub-batch's loss by ``1 / (grad_accum_steps * split_divisor)``.
+        Re-raises if the micro-batch already has size ``<= 1``.
+        """
+        total_loss = 0.0
+        pending: list[tuple[dict[str, Tensor], int, bool]] = [
+            (batch, 1, can_zero_grad)
+        ]
+
+        while pending:
+            sub_batch, split_divisor, allow_zero_grad = pending.pop()
+            batch_size = int(next(iter(sub_batch.values())).size(0))
+            oom_exc: BaseException | None = None
+            try:
+                total_loss += self._try_microbatch(
+                    sub_batch,
+                    grad_accum_steps=grad_accum_steps,
+                    split_divisor=split_divisor,
+                )
+                continue
+            except Exception as exc:
+                if not _is_cuda_oom(exc) or batch_size <= 1:
+                    raise
+                oom_exc = exc
+
+            # Release traceback/autograd references outside the except block
+            # before emptying the CUDA cache and retrying smaller halves.
+            del oom_exc
+            if allow_zero_grad:
+                self.optimizer.zero_grad(set_to_none=True)
+            gc.collect()
+            if self.device.type == "cuda" and torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+            first_half, second_half = _split_batch(sub_batch)
+            next_divisor = split_divisor * 2
+            mid = batch_size // 2
+            warnings.warn(
+                f"CUDA OOM on micro-batch size {batch_size} at step {self.global_step}; "
+                f"splitting into ({mid}, {batch_size - mid}) with divisor={next_divisor}.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            self._append_log(
+                {
+                    "event": "oom_recovery",
+                    "step": self.global_step,
+                    "epoch": self.epoch,
+                    "batch_size": batch_size,
+                    "split_sizes": [mid, batch_size - mid],
+                    "split_divisor": next_divisor,
+                }
+            )
+            # Push second half first so first half executes next (LIFO stack).
+            pending.append((second_half, next_divisor, False))
+            pending.append((first_half, next_divisor, allow_zero_grad))
+
+        return total_loss
 
     def _run_validation_step(self) -> float:
         val_loss = self.evaluate()
