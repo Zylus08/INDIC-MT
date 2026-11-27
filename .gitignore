@@ -9,6 +9,8 @@ build/
 .venv/
 venv/
 .pytest_cache/
+.cache/
+.venv-cuda/
 .coverage
 htmlcov/
 
@@ -17,9 +19,7 @@ data/
 raw_data/
 processed_data/
 artifacts/checkpoints/
-artifacts/tokenizers/*.model
-artifacts/tokenizers/*.vocab
-artifacts/tokenizers/*.json
+artifacts/tokenizers/*
 artifacts/predictions/
 artifacts/figures/
 artifacts/metrics/

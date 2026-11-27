@@ -2,8 +2,8 @@
 
 This guide documents hardware discovery, memory/precision tradeoffs, throughput optimization, and resumable execution procedures for **INDIC-MT** (`Seq2SeqTransformer` training and evaluation).
 
-> [!IMPORTANT]
-> **No Fabricated Numbers**: Measured throughput (`tokens/sec`), peak VRAM (`MB`), and checkpoint latencies are **pending** until `scripts/benchmark_gpu.py` is executed on the target CUDA environment. Do not extrapolate or assume throughput figures before running the benchmark.
+> [!NOTE]
+> **Measured Hardware Qualification (2026-11-27)**: All local GPU figures below are exact measurements recorded on **NVIDIA GeForce RTX 3050 Laptop GPU (4,096 MB VRAM, Ampere `sm_86`, Driver `592.82`, PyTorch `2.5.1+cu121`, CUDA `12.1`, cuDNN `90100`)** via `scripts/benchmark_gpu.py` and stored in `artifacts/manifests/gpu_benchmark.json`. Cloud GPU rows remain unmeasured until benchmarked on target cloud hardware.
 
 ---
 
@@ -41,29 +41,68 @@ $$\text{tokens\_per\_run} = \text{max\_steps} \times \text{batch\_tokens} \times
 
 plus periodic validation and checkpointing overhead.
 
-### Measured Benchmark Results
+### Measured Benchmark Results (RTX 3050 Laptop GPU, 4 GB VRAM)
 
-| Environment | Device / VRAM | Precision | Token Budget | Tokens/sec | Peak VRAM (MB) | Est. 12-Run Total (hrs) |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| Local Laptop GPU | RTX 3050 Laptop (4 GB) | `fp16` / `fp32` | `1024`–`4096` | *Pending (`benchmark_gpu.py`)* | *Pending* | *Pending* |
-| Cloud GPU | T4 (16 GB) / L4 (24 GB) / A100 | `fp16` / `bf16` | `2048`–`4096` | *Pending (`benchmark_gpu.py`)* | *Pending* | *Pending* |
+Command executed (`configs/full.yaml`, `vocab_size=16000`, `seq_len=64`, `warmup_steps=3`, `measure_steps=10`, `seed=42`):
+
+```bash
+.\.venv-cuda\Scripts\python.exe scripts/benchmark_gpu.py --config configs/full.yaml --token-budgets 1024 2048 4096 6144 8192 --measure-steps 10 --warmup-steps 3
+```
+
+| Precision | Token Budget | Batch Size | Mean Step (ms) | Tokens/sec | Peak Allocated (MB) | Peak Reserved (MB) | Est. Per-Run (hrs) | Est. 12-Run Total (hrs) | Status |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `fp32` | `1024` | `16` | `227.075` | `4,509.53` | `521.32` | `576.00` | `10.6863` | `128.2351` | `ok` |
+| `fp32` | `2048` | `32` | `238.806` | `8,576.00` | `918.84` | `1,056.00` | `5.6616` | `67.9390` | `ok` |
+| `fp32` | `4096` | `64` | `195.328` | `20,969.90` | `1,699.13` | `1,970.00` | `2.3683` | `28.4192` | `ok` |
+| `fp32` | `6144` | `96` | `314.067` | `19,562.68` | `2,493.92` | `2,910.00` | `2.5322` | `30.3863` | `ok` |
+| `fp32` | `8192` | `128` | `347.736` | `23,558.13` | `3,270.72` | `3,836.00` | `2.1179` | `25.4148` | `ok` |
+| `fp16` | `1024` | `16` | `242.034` | `4,230.82` | `452.95` | `516.00` | `11.3843` | `136.6122` | `ok` |
+| `fp16` | `2048` | `32` | `239.960` | `8,534.75` | `760.55` | `876.00` | `5.6885` | `68.2622` | `ok` |
+| `fp16` | `4096` | `64` | `218.081` | `18,781.98` | `1,365.24` | `1,634.00` | `2.6337` | `31.6047` | `ok` |
+| `fp16` | `6144` | `96` | `402.851` | `15,251.28` | `1,978.37` | `2,394.00` | `3.2227` | `38.6728` | `ok` |
+| `fp16` | `8192` | `128` | `219.910` | `37,251.57` | `2,578.62` | `3,120.00` | `1.3723` | `16.4670` | `ok` |
+| `bf16` | `1024` | `16` | `241.479` | `4,240.53` | `452.95` | `516.00` | `11.3585` | `136.3016` | `ok` |
+| `bf16` | `2048` | `32` | `206.780` | `9,904.24` | `760.55` | `876.00` | `4.9143` | `58.9718` | `ok` |
+| `bf16` | `4096` | `64` | `202.957` | `20,181.63` | `1,365.24` | `1,634.00` | `2.4573` | `29.4873` | `ok` |
+| `bf16` | `6144` | `96` | `196.043` | `31,340.04` | `1,978.37` | `2,394.00` | `1.6142` | `19.3707` | `ok` |
+| `bf16` | `8192` | `128` | `195.564` | `41,889.19` | `2,578.62` | `3,120.00` | `1.2302` | `14.7628` | `ok` |
+
+- **Checkpoint Overhead (`vocab_size=16000`, 3 trials)**: `36.89 MB` per checkpoint, `0.2184 s` mean atomic save, `0.2091 s` mean load.
+- **OOM Boundary Verification (`seq_len=64`)**: Probing higher budgets (`10240`, `12288`, `16384`) confirmed clean `status="oom"` handling in `scripts/benchmark_gpu.py`:
+  - **`fp32`**: OOMs at `token_budget=10240` (`batch_size=160`, tried to allocate `626.00 MiB` on top of `3.35 GiB` allocated). Safe ceiling is `8192` (`3,270.72 MB` allocated / `3,836.00 MB` reserved).
+  - **`fp16` / `bf16`**: Succeeds at `token_budget=10240` (`3,196.07 MB` allocated / `3,874.00 MB` reserved for `fp16` at `43,628.26 tok/s`; `3,196.06 MB` allocated / `3,876.00 MB` reserved for `bf16` at `42,856.33 tok/s`) and OOMs at `token_budget=12288` (`batch_size=192`, tried to allocate `750.00 MiB`).
 
 ---
 
-## 2. Safe Batch Sizes & Token Budgets (4 GB VRAM vs. Cloud GPUs)
+## 2. Safe Batch Sizes, Token Budgets & Compute Feasibility Gate
 
 The default `Seq2SeqTransformer` (`d_model=256`, `nhead=4`, `3+3` layers, `dim_feedforward=1024`, `max_seq_len=128`, shared vocab `8000` or `16000`) is compact, but activation memory scales quadratically with sequence length in self/cross-attention and linearly with `batch_size * seq_len * vocab_size` in the output projection and cross-entropy loss.
 
-### Recommended Starting Profiles
+### Recommended Starting Profiles (Matched 8,192 Effective Tokens/Step)
 
-| Hardware Tier | Typical VRAM | `batch_tokens` | `max_batch_sentences` | `grad_accum_steps` | Effective Tokens / Step | `mixed_precision` |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **4 GB Laptop GPU** (e.g., RTX 3050 Laptop) | 4 GB | `1024`–`2048` | `32`–`64` | `4`–`8` (to match `8192`) | `8192` | `fp16` |
-| **Mid-Range Cloud GPU** (e.g., T4) | 16 GB | `4096` | `64` | `2` | `8192` | `fp16` |
-| **Modern Cloud GPU** (e.g., L4, A10G, A100) | 24–80 GB | `4096`–`8192` | `64`–`128` | `1`–`2` | `8192` | `bf16` (or `fp16`) |
+| Hardware Tier | Typical VRAM | `batch_tokens` | `max_batch_sentences` | `grad_accum_steps` | Effective Tokens / Step | `mixed_precision` | Notes |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **4 GB Laptop GPU (Safe Default)** | 4 GB | `4096` | `64` | `2` | `8192` | `fp16` | `1,365.24 MB` alloc / `1,634.00 MB` reserved; ~2.4 GB headroom for `seq_len=128` & Windows WDDM |
+| **4 GB Laptop GPU (High-Throughput)** | 4 GB | `8192` | `128` | `1` | `8192` | `fp16` (or `bf16`) | `2,578.62 MB` alloc / `3,120.00 MB` reserved; 1.98x faster (`37,251.57 tok/s`), tighter VRAM margin |
+| **Mid-Range Cloud GPU** (e.g., T4) | 16 GB | `4096`–`8192` | `64`–`128` | `1`–`2` | `8192` | `fp16` | Plenty of VRAM headroom; `bf16` unavailable on Turing T4 |
+| **Modern Cloud GPU** (e.g., L4, A10G, A100) | 24–80 GB | `8192` | `128` | `1` | `8192` | `bf16` (or `fp16`) | Eliminates gradient-accumulation overhead and supports parallel runs |
 
 > [!TIP]
-> **Preserving Optimization Budget**: Across all experimental conditions (A–D), keep the effective tokens per optimizer step (`batch_tokens * grad_accum_steps`) and `max_steps` identical. When lowering `batch_tokens` to fit 4 GB VRAM (e.g., `4096 -> 2048`), double `grad_accum_steps` (`2 -> 4`) so `verify_matched_optimization_budget()` remains satisfied.
+> **Preserving Optimization Budget**: Across all experimental conditions (A–D), keep the effective tokens per optimizer step (`batch_tokens * grad_accum_steps = 8192` in `configs/full.yaml`) and `max_steps = 20000` identical (`163.84M` tokens/run). Switching between `batch_tokens=4096, grad_accum_steps=2` and `batch_tokens=8192, grad_accum_steps=1` preserves `verify_matched_optimization_budget()`.
+
+### Compute Feasibility Gate (RTX 3050 Laptop GPU vs. Weekend Deadline)
+
+Projections computed via `estimate_experiment_hours()` using measured RTX 3050 `fp16` throughput (`18,781.98 tok/s` at default `batch_tokens=4096`, and `37,251.57 tok/s` at `batch_tokens=8192`), assuming 20 validation events (`15 s` each), 11 checkpoint saves (`2 s` each), and `5%` misc overhead for `full.yaml` (`163.84M` tokens/run):
+
+| Scope | Matrix | Runs | `pilot.yaml` (`fp16@4096`, 8.19M tok/run) | `full.yaml` Default (`fp16@4096`, `18,781.98 tok/s`) | `full.yaml` Tuned (`fp16@8192`, `37,251.57 tok/s`) | Local RTX 3050 Verdict (48h Weekend Gate) |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Scope 1** | 1 lang × 1 vocab (A/C + B/D) | **2** | `0.33 h` (`0.1633 h/run`) | **`5.27 h`** (`2.6337 h/run`) | **`2.74 h`** (`1.3723 h/run`) | **PASS (Feasible locally)** — completes in a single session |
+| **Scope 2** | 3 langs × 1 vocab | **6** | `0.98 h` (`0.1633 h/run`) | **`15.80 h`** (`2.6337 h/run`) | **`8.23 h`** (`1.3723 h/run`) | **PASS WITH CAUTION** — feasible over a weekend using `last.pt` resume |
+| **Scope 3** | 3 langs × 2 vocabs (complete) | **12** | `1.96 h` (`0.1633 h/run`) | **`31.60 h`** (`2.6337 h/run`) | **`16.47 h`** (`1.3723 h/run`) | **REMOTE GPU RECOMMENDED** — 31.60 h default (plus 24× beam-search evals) risks laptop thermal throttling and weekend overrun |
+
+**Remote GPU Guidance for Scope 3 (`12` full training runs + `24` beam-search evaluations)**:
+- Use a **cloud GPU with >=16 GB VRAM** (e.g., **NVIDIA T4 16 GB**, **L4 24 GB**, or **A100 40/80 GB**) with `batch_tokens=8192, grad_accum_steps=1, max_batch_sentences=128` (`bf16` on L4/A100, `fp16` on T4).
+- On a laptop RTX 3050 (4 GB), Scope 1 and `pilot.yaml` (full 12-run pilot in `1.96 h`) are ideal for local iteration and ablation verification before dispatching Scope 3 to cloud compute.
 
 ---
 

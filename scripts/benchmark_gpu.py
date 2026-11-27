@@ -146,8 +146,13 @@ def _benchmark_single_config(
         _sync_if_cuda(device)
         elapsed = max(1e-6, time.perf_counter() - start)
 
-        peak_vram_mb = (
+        peak_allocated_mb = (
             float(torch.cuda.max_memory_allocated(device)) / (1024.0**2)
+            if device.type == "cuda"
+            else 0.0
+        )
+        peak_reserved_mb = (
+            float(torch.cuda.max_memory_reserved(device)) / (1024.0**2)
             if device.type == "cuda"
             else 0.0
         )
@@ -164,7 +169,9 @@ def _benchmark_single_config(
             "status": "ok",
             "mean_step_time_ms": round(mean_step_ms, 3),
             "tokens_per_sec": round(tokens_per_sec, 2),
-            "peak_vram_mb": round(peak_vram_mb, 2),
+            "peak_vram_mb": round(peak_allocated_mb, 2),
+            "peak_allocated_mb": round(peak_allocated_mb, 2),
+            "peak_reserved_mb": round(peak_reserved_mb, 2),
             "estimated_per_run_hours": est["per_run_hours"],
             "estimated_total_12_runs_hours": est["total_hours"],
         }
