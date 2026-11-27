@@ -1,0 +1,47 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Large data, checkpoints, and generated artifacts
+data/
+raw_data/
+processed_data/
+artifacts/checkpoints/
+artifacts/tokenizers/*.model
+artifacts/tokenizers/*.vocab
+artifacts/tokenizers/*.json
+artifacts/predictions/
+artifacts/figures/
+artifacts/metrics/
+artifacts/manifests/*.json
+!artifacts/manifests/.gitkeep
+!artifacts/tokenizers/.gitkeep
+!artifacts/checkpoints/.gitkeep
+!artifacts/predictions/.gitkeep
+!artifacts/metrics/.gitkeep
+!artifacts/figures/.gitkeep
+
+# Logs and temporary files
+*.log
+logs/
+runs/
+wandb/
+.DS_Store
+Thumbs.db
+
+# Credentials and environment
+.env
+.env.*
+*.pem
+*.key
+huggingface_token*

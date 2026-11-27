@@ -1,0 +1,68 @@
+name: pilot
+
+data:
+  languages: ["hi", "ta", "bn"]
+  sample_size: 20000
+  seed: 42
+  normalization: NFC
+  min_chars: 3
+  max_chars: 512
+  min_words: 1
+  max_words: 100
+  max_length_ratio: 3.0
+  deduplicate: true
+  sample_after_filter: true
+  raw_dir: data/raw
+  processed_dir: data/processed
+  samanantar_revision: main
+  flores_url: https://dl.fbaipublicfiles.com/nllb/flores200_dataset.tar.gz
+
+tokenizer:
+  vocab_sizes: [8000, 16000]
+  dropout_p: 0.1
+  perturbation_seed: 42
+  min_frequency: 2
+  special_tokens: ["<pad>", "<bos>", "<eos>", "<unk>"]
+  shared_vocab: true
+  output_dir: artifacts/tokenizers
+
+model:
+  d_model: 256
+  nhead: 4
+  num_encoder_layers: 3
+  num_decoder_layers: 3
+  dim_feedforward: 1024
+  dropout: 0.1
+  max_seq_len: 128
+  tie_embeddings: true
+  tie_output_projection: true
+
+training:
+  seed: 42
+  max_steps: 2000
+  batch_tokens: 2048
+  max_batch_sentences: 64
+  lr: 0.0005
+  warmup_steps: 200
+  weight_decay: 0.01
+  betas: [0.9, 0.98]
+  label_smoothing: 0.1
+  grad_clip: 1.0
+  grad_accum_steps: 2
+  mixed_precision: fp16
+  eval_every_steps: 250
+  save_every_steps: 500
+  log_every_steps: 50
+  num_workers: 2
+  checkpoint_dir: artifacts/checkpoints
+
+evaluation:
+  beam_width: 4
+  length_penalty: 0.6
+  max_decode_len: 128
+  batch_size: 32
+  predictions_dir: artifacts/predictions
+  metrics_dir: artifacts/metrics
+
+manifests_dir: artifacts/manifests
+figures_dir: artifacts/figures

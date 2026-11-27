@@ -1,0 +1,506 @@
+"""Config-driven Transformer trainer with AMP, dynamic batching, and resume."""
+
+from __future__ import annotations
+
+import inspect
+import json
+import math
+import os
+import random
+import time
+from pathlib import Path
+from typing import Any, Callable, Sequence
+
+import numpy as np
+import torch
+from torch import Tensor, nn
+from torch.optim import AdamW
+from torch.utils.data import DataLoader
+
+from src.training.batching import DynamicTokenBatcher, collate_mt_batch
+from src.training.scheduler import WarmupCosineScheduler, WarmupInverseSqrtScheduler
+from src.utils.config import ExperimentConfig
+from src.utils.repro import set_seed
+
+try:
+    import psutil  # type: ignore[import-untyped]
+except ImportError:  # pragma: no cover - optional dependency
+    psutil = None
+
+
+def get_optimization_budget(cfg: ExperimentConfig) -> dict[str, Any]:
+    """Extract optimization-budget hyperparameters that must match across conditions."""
+    t = cfg.training
+    return {
+        "max_steps": int(t.max_steps),
+        "batch_tokens": int(t.batch_tokens),
+        "max_batch_sentences": int(t.max_batch_sentences),
+        "lr": float(t.lr),
+        "warmup_steps": int(t.warmup_steps),
+        "grad_accum_steps": int(t.grad_accum_steps),
+        "weight_decay": float(t.weight_decay),
+        "betas": [float(t.betas[0]), float(t.betas[1])],
+        "grad_clip": float(t.grad_clip),
+        "label_smoothing": float(t.label_smoothing),
+    }
+
+
+def verify_matched_optimization_budget(
+    cfg_a: ExperimentConfig,
+    cfg_b: ExperimentConfig,
+) -> None:
+    """Verify two ExperimentConfigs share an identical optimization budget.
+
+    Raises:
+        ValueError: If any optimization-budget hyperparameter differs.
+    """
+    budget_a = get_optimization_budget(cfg_a)
+    budget_b = get_optimization_budget(cfg_b)
+    mismatches = {
+        k: (budget_a[k], budget_b[k])
+        for k in budget_a
+        if budget_a[k] != budget_b[k]
+    }
+    if mismatches:
+        raise ValueError(
+            f"Optimization budget mismatch between '{cfg_a.name}' and '{cfg_b.name}': "
+            f"{mismatches}"
+        )
+
+
+def _capture_rng_state() -> dict[str, Any]:
+    state: dict[str, Any] = {
+        "python": random.getstate(),
+        "numpy": np.random.get_state(),
+        "torch": torch.get_rng_state(),
+    }
+    if torch.cuda.is_available():
+        state["cuda"] = torch.cuda.get_rng_state_all()
+    return state
+
+
+def _restore_rng_state(state: dict[str, Any]) -> None:
+    if "python" in state:
+        random.setstate(state["python"])
+    if "numpy" in state:
+        np.random.set_state(state["numpy"])
+    if "torch" in state:
+        torch_state = state["torch"]
+        if isinstance(torch_state, torch.Tensor) and torch_state.device.type != "cpu":
+            torch_state = torch_state.cpu()
+        torch.set_rng_state(torch_state)
+    if "cuda" in state and torch.cuda.is_available():
+        cuda_states = [
+            s.cpu() if isinstance(s, torch.Tensor) and s.device.type != "cpu" else s
+            for s in state["cuda"]
+        ]
+        torch.cuda.set_rng_state_all(cuda_states)
+
+
+def _get_resource_metrics(device: torch.device) -> dict[str, float]:
+    peak_gpu_mem_mb = 0.0
+    if device.type == "cuda" and torch.cuda.is_available():
+        peak_gpu_mem_mb = float(torch.cuda.max_memory_allocated(device)) / (1024.0 ** 2)
+
+    ram_mb = 0.0
+    cpu_percent = 0.0
+    if psutil is not None:
+        proc = psutil.Process()
+        ram_mb = float(proc.memory_info().rss) / (1024.0 ** 2)
+        cpu_percent = float(psutil.cpu_percent(interval=None))
+
+    return {
+        "peak_gpu_mem_mb": round(peak_gpu_mem_mb, 2),
+        "ram_mb": round(ram_mb, 2),
+        "cpu_percent": round(cpu_percent, 2),
+    }
+
+
+class Trainer:
+    """Config-driven sequence-to-sequence Transformer trainer.
+
+    Supports AdamW optimization, warmup LR scheduling, gradient clipping,
+    CUDA mixed precision (safe no-op on CPU), dynamic token-budget batching,
+    gradient accumulation, periodic validation on FLORES dev, atomic checkpointing
+    (`last.pt` and `best.pt`), exact resume, and JSONL metric/resource logging.
+    """
+
+    def __init__(
+        self,
+        model: nn.Module,
+        cfg: ExperimentConfig,
+        train_pairs: Sequence[tuple[Sequence[int], Sequence[int]]],
+        val_pairs: Sequence[tuple[Sequence[int], Sequence[int]]] | None = None,
+        *,
+        pad_id: int = 0,
+        checkpoint_dir: str | Path | None = None,
+        device: str | torch.device | None = None,
+        scheduler_type: str = "inverse_sqrt",
+        run_metadata: dict[str, Any] | None = None,
+        on_epoch_start: Callable[[int], Sequence[tuple[Sequence[int], Sequence[int]]]] | None = None,
+    ) -> None:
+        self.cfg = cfg
+        tcfg = cfg.training
+        if tcfg.max_steps <= 0:
+            raise ValueError(f"max_steps must be positive, got {tcfg.max_steps}")
+        if tcfg.grad_accum_steps <= 0:
+            raise ValueError(
+                f"grad_accum_steps must be positive, got {tcfg.grad_accum_steps}"
+            )
+
+        set_seed(tcfg.seed)
+
+        if device is None:
+            self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        else:
+            self.device = torch.device(device)
+
+        self.model = model.to(self.device)
+        self.train_pairs = train_pairs
+        self.val_pairs = val_pairs
+        self.pad_id = int(pad_id)
+        self.on_epoch_start = on_epoch_start
+        self.run_metadata = dict(run_metadata or {})
+
+        self.checkpoint_dir = Path(checkpoint_dir or tcfg.checkpoint_dir)
+        self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
+        self.log_path = self.checkpoint_dir / "train_log.jsonl"
+
+        self.optimizer = AdamW(
+            self.model.parameters(),
+            lr=tcfg.lr,
+            betas=tuple(tcfg.betas),
+            weight_decay=tcfg.weight_decay,
+        )
+
+        if scheduler_type == "inverse_sqrt":
+            self.scheduler = WarmupInverseSqrtScheduler(
+                self.optimizer,
+                warmup_steps=tcfg.warmup_steps,
+            )
+        elif scheduler_type == "cosine":
+            self.scheduler = WarmupCosineScheduler(
+                self.optimizer,
+                warmup_steps=tcfg.warmup_steps,
+                max_steps=tcfg.max_steps,
+            )
+        else:
+            raise ValueError(f"Unsupported scheduler_type: {scheduler_type}")
+
+        mp = str(tcfg.mixed_precision).lower()
+        self.use_amp = self.device.type == "cuda" and mp in ("fp16", "bf16")
+        self.amp_dtype = torch.float16 if mp == "fp16" else torch.bfloat16
+        self.scaler = torch.amp.GradScaler(
+            "cuda",
+            enabled=(self.use_amp and self.amp_dtype == torch.float16),
+        )
+
+        self.criterion = nn.CrossEntropyLoss(
+            ignore_index=self.pad_id,
+            label_smoothing=float(tcfg.label_smoothing),
+        )
+        self.val_criterion = nn.CrossEntropyLoss(
+            ignore_index=self.pad_id,
+            reduction="sum",
+        )
+
+        self._forward_params = set(inspect.signature(self.model.forward).parameters)
+        self.global_step = 0
+        self.epoch = 0
+        self._epoch_batch_idx = 0
+        self.best_val_loss = float("inf")
+
+    def _call_model(self, batch: dict[str, Tensor]) -> Tensor:
+        src = batch["src"]
+        tgt_in = batch["tgt_in"]
+        src_pad_mask = batch["src_pad_mask"]
+        tgt_pad_mask = batch["tgt_pad_mask"]
+
+        if "src_pad_mask" in self._forward_params and "tgt_pad_mask" in self._forward_params:
+            return self.model(
+                src,
+                tgt_in,
+                src_pad_mask=src_pad_mask,
+                tgt_pad_mask=tgt_pad_mask,
+            )
+        if (
+            "src_key_padding_mask" in self._forward_params
+            and "tgt_key_padding_mask" in self._forward_params
+        ):
+            return self.model(
+                src,
+                tgt_in,
+                src_key_padding_mask=src_pad_mask,
+                tgt_key_padding_mask=tgt_pad_mask,
+            )
+        return self.model(src, tgt_in)
+
+    def _move_batch(self, batch: dict[str, Tensor]) -> dict[str, Tensor]:
+        return {k: v.to(self.device, non_blocking=True) for k, v in batch.items()}
+
+    def _make_loader(
+        self,
+        pairs: Sequence[tuple[Sequence[int], Sequence[int]]],
+        epoch: int,
+        shuffle: bool,
+    ) -> DataLoader:
+        tcfg = self.cfg.training
+        max_seq_len = self.cfg.model.max_seq_len
+        batcher = DynamicTokenBatcher(
+            pairs,
+            batch_tokens=tcfg.batch_tokens,
+            max_batch_sentences=tcfg.max_batch_sentences,
+            max_seq_len=max_seq_len,
+            seed=tcfg.seed,
+            epoch=epoch,
+            shuffle=shuffle,
+        )
+        return DataLoader(
+            pairs,  # type: ignore[arg-type]
+            batch_sampler=batcher,
+            num_workers=0,
+            collate_fn=lambda b: collate_mt_batch(
+                b,
+                pad_id=self.pad_id,
+                max_seq_len=max_seq_len,
+            ),
+        )
+
+    def _append_log(self, record: dict[str, Any]) -> None:
+        with open(self.log_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record) + "\n")
+
+    def save_checkpoint(self, filename: str = "last.pt") -> Path:
+        """Atomically save training state to `checkpoint_dir / filename`."""
+        ckpt_path = self.checkpoint_dir / filename
+        tmp_path = self.checkpoint_dir / f".{filename}.tmp"
+        payload = {
+            "model": self.model.state_dict(),
+            "optimizer": self.optimizer.state_dict(),
+            "scheduler": self.scheduler.state_dict(),
+            "scaler": self.scaler.state_dict(),
+            "step": self.global_step,
+            "epoch": self.epoch,
+            "epoch_batch_idx": self._epoch_batch_idx,
+            "best_val_loss": self.best_val_loss,
+            "rng_state": _capture_rng_state(),
+            "config": self.cfg.to_dict(),
+            "optimization_budget": get_optimization_budget(self.cfg),
+            "run_metadata": self.run_metadata,
+        }
+        torch.save(payload, tmp_path)
+        os.replace(tmp_path, ckpt_path)
+        return ckpt_path
+
+    def resume_from_checkpoint(self, checkpoint_path: str | Path) -> None:
+        """Restore model, optimizer, scheduler, scaler, counters, and RNG states."""
+        payload = torch.load(
+            checkpoint_path,
+            map_location=self.device,
+            weights_only=False,
+        )
+        self.model.load_state_dict(payload["model"])
+        self.optimizer.load_state_dict(payload["optimizer"])
+        self.scheduler.load_state_dict(payload["scheduler"])
+        if "scaler" in payload:
+            self.scaler.load_state_dict(payload["scaler"])
+        self.global_step = int(payload["step"])
+        self.epoch = int(payload["epoch"])
+        self._epoch_batch_idx = int(payload.get("epoch_batch_idx", 0))
+        self.best_val_loss = float(payload.get("best_val_loss", float("inf")))
+        if "rng_state" in payload:
+            _restore_rng_state(payload["rng_state"])
+
+    @torch.no_grad()
+    def evaluate(
+        self,
+        val_pairs: Sequence[tuple[Sequence[int], Sequence[int]]] | None = None,
+    ) -> float:
+        """Compute token-averaged cross-entropy loss on validation data (FLORES dev)."""
+        pairs = val_pairs if val_pairs is not None else self.val_pairs
+        if not pairs:
+            raise ValueError("No validation pairs provided for evaluation.")
+
+        was_training = self.model.training
+        self.model.eval()
+        loader = self._make_loader(pairs, epoch=0, shuffle=False)
+
+        total_loss = 0.0
+        total_tokens = 0
+
+        for raw_batch in loader:
+            batch = self._move_batch(raw_batch)
+            with torch.amp.autocast(
+                device_type=self.device.type,
+                dtype=self.amp_dtype,
+                enabled=self.use_amp,
+            ):
+                logits = self._call_model(batch)
+                targets = batch["tgt_out"]
+                loss_sum = self.val_criterion(
+                    logits.reshape(-1, logits.size(-1)),
+                    targets.reshape(-1),
+                )
+
+            non_pad = int(targets.ne(self.pad_id).sum().item())
+            total_loss += float(loss_sum.item())
+            total_tokens += non_pad
+
+        if was_training:
+            self.model.train()
+
+        if total_tokens == 0:
+            return float("inf")
+        return total_loss / float(total_tokens)
+
+    def train(self, resume_path: str | Path | None = None) -> dict[str, Any]:
+        """Run the training loop up to `cfg.training.max_steps`."""
+        if resume_path is not None:
+            self.resume_from_checkpoint(resume_path)
+
+        tcfg = self.cfg.training
+        self.model.train()
+        self.optimizer.zero_grad(set_to_none=True)
+
+        if self.device.type == "cuda" and torch.cuda.is_available():
+            torch.cuda.reset_peak_memory_stats(self.device)
+
+        micro_step = 0
+        accum_loss = 0.0
+        window_loss = 0.0
+        window_steps = 0
+        window_tokens = 0
+        window_start_time = time.perf_counter()
+        last_val_loss: float | None = None
+        last_eval_step = -1
+
+        while self.global_step < tcfg.max_steps:
+            if self.on_epoch_start is not None:
+                epoch_pairs = self.on_epoch_start(self.epoch)
+            else:
+                epoch_pairs = self.train_pairs
+
+            loader = self._make_loader(epoch_pairs, epoch=self.epoch, shuffle=True)
+            if len(loader) == 0:
+                raise ValueError("Training dataset produced zero batches.")
+
+            batches_to_skip = self._epoch_batch_idx
+            for batch_idx, raw_batch in enumerate(loader):
+                if batch_idx < batches_to_skip:
+                    continue
+                self._epoch_batch_idx = batch_idx + 1
+                batch = self._move_batch(raw_batch)
+                non_pad_tokens = int(batch["tgt_out"].ne(self.pad_id).sum().item())
+
+                with torch.amp.autocast(
+                    device_type=self.device.type,
+                    dtype=self.amp_dtype,
+                    enabled=self.use_amp,
+                ):
+                    logits = self._call_model(batch)
+                    loss = self.criterion(
+                        logits.reshape(-1, logits.size(-1)),
+                        batch["tgt_out"].reshape(-1),
+                    )
+
+                scaled_loss = loss / float(tcfg.grad_accum_steps)
+                self.scaler.scale(scaled_loss).backward()
+
+                accum_loss += float(loss.item())
+                window_tokens += non_pad_tokens
+                micro_step += 1
+
+                if micro_step % tcfg.grad_accum_steps != 0:
+                    continue
+
+                self.scaler.unscale_(self.optimizer)
+                grad_norm = float(
+                    torch.nn.utils.clip_grad_norm_(
+                        self.model.parameters(),
+                        tcfg.grad_clip,
+                    )
+                )
+                self.scaler.step(self.optimizer)
+                self.scaler.update()
+                self.optimizer.zero_grad(set_to_none=True)
+                self.scheduler.step()
+
+                self.global_step += 1
+                step_loss = accum_loss / float(tcfg.grad_accum_steps)
+                accum_loss = 0.0
+                window_loss += step_loss
+                window_steps += 1
+
+                if (
+                    self.global_step % tcfg.log_every_steps == 0
+                    or self.global_step == tcfg.max_steps
+                ):
+                    elapsed = max(1e-6, time.perf_counter() - window_start_time)
+                    avg_loss = window_loss / float(max(1, window_steps))
+                    record = {
+                        "event": "train",
+                        "step": self.global_step,
+                        "epoch": self.epoch,
+                        "loss": round(avg_loss, 6),
+                        "lr": float(self.optimizer.param_groups[0]["lr"]),
+                        "grad_norm": round(grad_norm, 6),
+                        "step_time_sec": round(elapsed / float(max(1, window_steps)), 6),
+                        "tokens_per_sec": round(float(window_tokens) / elapsed, 2),
+                        **_get_resource_metrics(self.device),
+                    }
+                    self._append_log(record)
+                    window_loss = 0.0
+                    window_steps = 0
+                    window_tokens = 0
+                    window_start_time = time.perf_counter()
+
+                if (
+                    self.val_pairs is not None
+                    and self.global_step % tcfg.eval_every_steps == 0
+                ):
+                    last_val_loss = self._run_validation_step()
+                    last_eval_step = self.global_step
+
+                if self.global_step % tcfg.save_every_steps == 0:
+                    self.save_checkpoint("last.pt")
+
+                if self.global_step >= tcfg.max_steps:
+                    break
+
+            if self.global_step < tcfg.max_steps:
+                self.epoch += 1
+                self._epoch_batch_idx = 0
+
+        if self.val_pairs is not None and last_eval_step != self.global_step:
+            last_val_loss = self._run_validation_step()
+
+        last_ckpt = self.save_checkpoint("last.pt")
+        return {
+            "final_step": self.global_step,
+            "final_epoch": self.epoch,
+            "best_val_loss": self.best_val_loss,
+            "last_val_loss": last_val_loss,
+            "last_checkpoint": str(last_ckpt),
+            "best_checkpoint": str(self.checkpoint_dir / "best.pt"),
+            "log_path": str(self.log_path),
+        }
+
+    def _run_validation_step(self) -> float:
+        val_loss = self.evaluate()
+        is_best = val_loss < self.best_val_loss
+        if is_best:
+            self.best_val_loss = val_loss
+            self.save_checkpoint("best.pt")
+
+        record = {
+            "event": "val",
+            "step": self.global_step,
+            "epoch": self.epoch,
+            "val_loss": round(val_loss, 6),
+            "val_ppl": round(math.exp(min(val_loss, 20.0)), 4),
+            "best_val_loss": round(self.best_val_loss, 6),
+            "is_best": is_best,
+            **_get_resource_metrics(self.device),
+        }
+        self._append_log(record)
+        return val_loss
