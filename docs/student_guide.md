@@ -51,11 +51,11 @@ print(f"Manifest saved to: {manifest_path}")
 
 ## 3. Acquiring & Preprocessing Samanantar and FLORES-200
 
-1. **Training data (Samanantar)**: Parallel English–Indic pairs for `hi`, `ta`, and `bn` are downloaded to `data/raw/`.
+1. **Training data (Samanantar)**: Parallel English–Indic pairs for `hi`, `ta`, and `bn` are streamed to `data/raw/samanantar/`. Specifically, the `100k` (`full`) and `20k` (`pilot`) subsets were sampled (`seed=42`) from the **first `150,000` streamed rows** per language (pinned locally by verified SHA-256 checksums in `artifacts/manifests/data_acquisition_summary.json`), **not** uniformly from all ~49.7M Samanantar rows.
 2. **Validation & test data (FLORES-200)**: Downloaded from `data.flores_url` (`dev` and `devtest` splits mapped via `LANGUAGE_METADATA` codes `hin_Deva`, `tam_Taml`, `ben_Beng`).
 3. **Preprocessing & filtering**:
    - All text is normalized to **Unicode NFC** (`data.normalization: NFC`) so Indic combining characters (matras, virama/halant, nukta) have a single canonical representation.
-   - Sentence pairs are filtered by character length (`3`–`512`), word count (`1`–`100`), and source/target length ratio (`<= 3.0`), then deduplicated before deterministic sampling (`seed: 42`).
+   - Sentence pairs are filtered by character length (`3`–`512`), word count (`1`–`100`), and source/target length ratio (`<= 3.0`), then deduplicated and decontaminated against FLORES-200 before deterministic sampling (`seed: 42`).
    - Processed splits are written to `data/processed/<experiment_name>/<lang>/`.
 
 ---
@@ -67,6 +67,7 @@ For each `(language, vocab_size)` pair:
 - **Canonical mode** (`dropout_p = 0.0`): Always applies deterministic BPE merges.
 - **BPE-dropout mode** (`dropout_p = 0.1`): Randomly drops merges with probability `0.1` during encoding, producing varied subword segmentations of the same surface word.
 - **Perturbed inference**: Uses `perturbation_seed: 42` so Condition **C** and Condition **D** experience the exact same deterministic subword perturbations at evaluation time.
+- **Cryptographic Fingerprint Binding & Quarantine**: Every trained checkpoint is cryptographically bound to `SubwordTokenizer.fingerprint` (SHA-256 over `vocab.json`, `merges.txt`, and normalized `meta.json` settings). Resuming training or running evaluation enforces fingerprint verification. The legacy pre-M1.2 checkpoint `artifacts/checkpoints/pilot_qual_hi_v8000` is **quarantined** and incompatible with post-M1.2 UTF-8 byte-fallback tokenizers (`byte_fallback=True`, `prepend_scheme="never"`).
 
 ---
 
@@ -75,6 +76,11 @@ For each `(language, vocab_size)` pair:
 - Start with `configs/pilot.yaml` to verify data loading, tokenization, checkpointing, and evaluation end-to-end before launching `configs/full.yaml`.
 - Each training run writes checkpoints (`best.pt`, `last.pt`) and training/validation loss logs into `artifacts/checkpoints/<run_id>/`.
 - Training uses AdamW (`lr: 5e-4`, `betas: [0.9, 0.98]`, `weight_decay: 0.01`), linear warmup (`warmup_steps`), label smoothing (`0.1`), gradient clipping (`1.0`), and `fp16` mixed precision when CUDA is available.
+- **Scheduler CLI (`scripts/run_scheduler.py`)**: Use the resource-aware scheduler to inspect status/ETAs (dry-run by default) or execute pending runs:
+  ```powershell
+  python scripts/run_scheduler.py --config configs/pilot.yaml --order train-first --languages hi ta bn --vocab-sizes 8000 16000 --execute
+  ```
+  Supported flags: `--config`, `--execute`, `--eval-only`, `--order {train-first,eval-first}`, `--allow-cpu` (for tiny CPU smoke runs when CUDA is unavailable), `--languages`, and `--vocab-sizes`.
 
 ---
 

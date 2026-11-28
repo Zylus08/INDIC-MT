@@ -34,6 +34,15 @@ def _is_valid_number(value: Any) -> bool:
     return math.isfinite(float(value))
 
 
+def _extract_numeric_score(value: Any) -> float | None:
+    """Extract a finite float from a flat number or nested ``{'score': ...}`` mapping."""
+    if isinstance(value, Mapping):
+        value = value.get("score")
+    if not _is_valid_number(value):
+        return None
+    return float(value)
+
+
 def _mean_or_none(values: Sequence[float | None]) -> float | None:
     """Compute arithmetic mean over finite non-None values, or None if empty."""
     valid = [float(v) for v in values if _is_valid_number(v)]
@@ -118,11 +127,11 @@ def _extract_metric_lookup(
         lang = rec.get("language")
         vocab = rec.get("vocab_size")
         cond = rec.get("condition")
-        val = rec.get(metric)
-        if lang is None or vocab is None or cond is None or not _is_valid_number(val):
+        score = _extract_numeric_score(rec.get(metric))
+        if lang is None or vocab is None or cond is None or score is None:
             continue
         key = (str(lang), int(vocab), str(cond))
-        lookup.setdefault(key, []).append(float(val))
+        lookup.setdefault(key, []).append(score)
 
     return {k: sum(vs) / len(vs) for k, vs in lookup.items()}
 

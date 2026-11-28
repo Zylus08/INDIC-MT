@@ -193,43 +193,79 @@ def discover_hardware(disk_path: str | Path | None = None) -> dict[str, Any]:
 
 
 def estimate_experiment_hours(
-    measured_tokens_per_sec: float,
+    measured_tokens_per_sec: float | None,
     cfg: ExperimentConfig,
     num_train_runs: int = 12,
     *,
+    measured_steps_per_sec: float | None = None,
+    non_pad_tokens_per_step: float | None = None,
     eval_overhead_sec_per_event: float = 15.0,
     checkpoint_overhead_sec_per_event: float = 2.0,
     misc_overhead_fraction: float = 0.05,
 ) -> dict[str, Any]:
     """Estimate per-run and total GPU-hours for a multi-run experiment.
 
-    Uses ``cfg.training.max_steps * cfg.training.batch_tokens * cfg.training.grad_accum_steps``
-    as the token budget per run, then adds periodic validation and checkpointing
-    overhead.
+    Prefers ``measured_steps_per_sec`` when available. Otherwise converts
+    ``measured_tokens_per_sec`` (measured in non-pad target tokens/sec by
+    :class:`~src.training.trainer.Trainer`) using ``non_pad_tokens_per_step``,
+    which defaults to ``0.40 * tokens_per_step`` (accounting for source/target
+    padding and dynamic token-budget efficiency). Adds periodic validation and
+    checkpointing overhead.
 
     Args:
-        measured_tokens_per_sec: Empirical training throughput in tokens/sec.
+        measured_tokens_per_sec: Empirical training throughput in non-pad target
+            tokens/sec (may be ``None`` if ``measured_steps_per_sec`` is given).
         cfg: Loaded :class:`~src.utils.config.ExperimentConfig`.
         num_train_runs: Number of training runs (default 12: 3 langs x 2 vocabs x 2 modes).
+        measured_steps_per_sec: Optional empirical optimizer steps/sec (preferred).
+        non_pad_tokens_per_step: Optional empirical non-pad target tokens per optimizer
+            step. Defaults to ``0.40 * batch_tokens * grad_accum_steps``.
         eval_overhead_sec_per_event: Estimated seconds per validation pass.
         checkpoint_overhead_sec_per_event: Estimated seconds per checkpoint save.
         misc_overhead_fraction: Fractional overhead for data loading, logging, and GC.
 
     Returns:
-        Dictionary containing token budgets, per-run hours, total hours, and
-        explicit overhead assumptions.
+        Dictionary containing token budgets, per-run hours, total hours, throughput
+        units, estimation basis, and explicit overhead assumptions.
     """
-    if measured_tokens_per_sec <= 0:
-        raise ValueError(
-            f"measured_tokens_per_sec must be positive, got {measured_tokens_per_sec}"
-        )
     if num_train_runs <= 0:
         raise ValueError(f"num_train_runs must be positive, got {num_train_runs}")
+    if measured_steps_per_sec is not None:
+        if measured_steps_per_sec <= 0:
+            raise ValueError(
+                f"measured_steps_per_sec must be positive, got {measured_steps_per_sec}"
+            )
+    elif measured_tokens_per_sec is None or measured_tokens_per_sec <= 0:
+        raise ValueError(
+            f"measured_tokens_per_sec must be positive when measured_steps_per_sec is None, "
+            f"got {measured_tokens_per_sec}"
+        )
+    if non_pad_tokens_per_step is not None and non_pad_tokens_per_step <= 0:
+        raise ValueError(
+            f"non_pad_tokens_per_step must be positive, got {non_pad_tokens_per_step}"
+        )
 
     tcfg = cfg.training
     tokens_per_step = int(tcfg.batch_tokens) * int(tcfg.grad_accum_steps)
+    effective_non_pad_tokens_per_step = (
+        float(non_pad_tokens_per_step)
+        if non_pad_tokens_per_step is not None
+        else 0.40 * float(tokens_per_step)
+    )
     tokens_per_run = int(tcfg.max_steps) * tokens_per_step
-    train_seconds_per_run = float(tokens_per_run) / float(measured_tokens_per_sec)
+    non_pad_tokens_per_run = float(tcfg.max_steps) * effective_non_pad_tokens_per_step
+
+    if measured_steps_per_sec is not None:
+        train_seconds_per_run = float(tcfg.max_steps) / float(measured_steps_per_sec)
+        effective_steps_per_sec = float(measured_steps_per_sec)
+        estimation_basis = "measured_steps_per_sec"
+        throughput_unit = "steps/sec"
+    else:
+        assert measured_tokens_per_sec is not None
+        train_seconds_per_run = non_pad_tokens_per_run / float(measured_tokens_per_sec)
+        effective_steps_per_sec = float(measured_tokens_per_sec) / effective_non_pad_tokens_per_step
+        estimation_basis = "non_pad_tokens_per_sec"
+        throughput_unit = "non_pad_target_tokens/sec"
 
     eval_every = max(1, int(tcfg.eval_every_steps))
     save_every = max(1, int(tcfg.save_every_steps))
@@ -251,15 +287,30 @@ def estimate_experiment_hours(
     return {
         "experiment_name": cfg.name,
         "num_train_runs": int(num_train_runs),
-        "measured_tokens_per_sec": float(measured_tokens_per_sec),
+        "measured_tokens_per_sec": (
+            float(measured_tokens_per_sec) if measured_tokens_per_sec is not None else None
+        ),
+        "measured_steps_per_sec": (
+            float(measured_steps_per_sec) if measured_steps_per_sec is not None else None
+        ),
+        "effective_steps_per_sec": round(effective_steps_per_sec, 4),
+        "throughput_unit": throughput_unit,
+        "estimation_basis": estimation_basis,
         "tokens_per_step": tokens_per_step,
+        "non_pad_tokens_per_step": round(effective_non_pad_tokens_per_step, 2),
         "tokens_per_run": tokens_per_run,
+        "non_pad_tokens_per_run": int(round(non_pad_tokens_per_run)),
         "total_tokens": tokens_per_run * int(num_train_runs),
         "train_hours_per_run": round(train_seconds_per_run / 3600.0, 4),
         "overhead_hours_per_run": round(overhead_seconds_per_run / 3600.0, 4),
         "per_run_hours": round(per_run_hours, 4),
         "total_hours": round(total_hours, 4),
         "assumptions": {
+            "estimation_basis": estimation_basis,
+            "throughput_unit": throughput_unit,
+            "non_pad_token_fraction": round(
+                effective_non_pad_tokens_per_step / float(max(1, tokens_per_step)), 4
+            ),
             "eval_events_per_run": num_eval_events,
             "checkpoint_events_per_run": num_checkpoint_events,
             "eval_overhead_sec_per_event": float(eval_overhead_sec_per_event),

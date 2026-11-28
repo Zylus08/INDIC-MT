@@ -8,7 +8,11 @@ from pathlib import Path
 
 import pytest
 
-from src.tokenization.bpe_tokenizer import SubwordTokenizer, train_bpe_tokenizer
+from src.tokenization.bpe_tokenizer import (
+    SubwordTokenizer,
+    compute_tokenizer_fingerprint,
+    train_bpe_tokenizer,
+)
 from src.tokenization.perturbation import compute_fertility, generate_perturbed_corpus
 from src.utils.config import TokenizerConfig
 
@@ -257,3 +261,88 @@ def test_byte_fallback_zero_unk_and_whitespace_roundtrip(
     )
     assert len(perturbed) == len(edge_cases)
     assert all(trained_tokenizer.unk_id not in seq for seq in perturbed)
+
+
+def test_compute_tokenizer_fingerprint_determinism(tmp_path: Path) -> None:
+    """Fingerprint must be deterministic SHA-256 and ignore mutable meta fields."""
+    cfg = TokenizerConfig(vocab_sizes=[500], min_frequency=1)
+    out_dir = tmp_path / "tok_fp"
+    train_bpe_tokenizer(
+        texts=_build_training_corpus(),
+        vocab_size=500,
+        output_dir=out_dir,
+        cfg=cfg,
+    )
+
+    fp1 = compute_tokenizer_fingerprint(out_dir)
+    fp2 = compute_tokenizer_fingerprint(out_dir)
+    assert fp1 == fp2
+    assert len(fp1) == 64
+    assert all(c in "0123456789abcdef" for c in fp1)
+
+    meta = json.loads((out_dir / "meta.json").read_text(encoding="utf-8"))
+    assert meta["fingerprint"] == fp1
+
+    tok = SubwordTokenizer(out_dir)
+    assert tok.fingerprint == fp1
+    tok.verify_compatibility(fp1)
+
+    # Adding/modifying mutable metadata fields must not change the fingerprint
+    meta["created_at"] = "2026-11-28T00:00:00Z"
+    meta["fingerprint"] = "stale-or-placeholder"
+    (out_dir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    assert compute_tokenizer_fingerprint(out_dir) == fp1
+
+
+def test_same_vocab_size_different_mapping_distinct_fingerprints(tmp_path: Path) -> None:
+    """Two vocab_size=500 tokenizers with different token-ID mappings must have distinct fingerprints."""
+    cfg = TokenizerConfig(vocab_sizes=[500], min_frequency=1)
+
+    corpus_a = [
+        f"alpha beta gamma delta sentence {i} नमस्ते दुनिया" for i in range(40)
+    ]
+    corpus_b = [
+        f"omega sigma theta kappa phrase {i} வணக்கம் உலகம்" for i in range(40)
+    ]
+
+    dir_a = tmp_path / "tok_a"
+    dir_b = tmp_path / "tok_b"
+    train_bpe_tokenizer(texts=corpus_a, vocab_size=500, output_dir=dir_a, cfg=cfg)
+    train_bpe_tokenizer(texts=corpus_b, vocab_size=500, output_dir=dir_b, cfg=cfg)
+
+    tok_a = SubwordTokenizer(dir_a)
+    tok_b = SubwordTokenizer(dir_b)
+
+    assert tok_a.vocab_size == 500
+    assert tok_b.vocab_size == 500
+    assert tok_a.vocab != tok_b.vocab
+    assert tok_a.fingerprint != tok_b.fingerprint
+
+    tok_a.verify_compatibility(tok_a.fingerprint)
+    with pytest.raises(ValueError, match="Tokenizer fingerprint mismatch"):
+        tok_a.verify_compatibility(tok_b.fingerprint)
+    with pytest.raises(ValueError, match="non-empty"):
+        tok_a.verify_compatibility("")
+
+
+def test_subword_tokenizer_rejects_mismatched_tokenizer_json_vocab(tmp_path: Path) -> None:
+    """SubwordTokenizer must raise ValueError if tokenizer.json vocab differs from vocab.json."""
+    cfg = TokenizerConfig(vocab_sizes=[500], min_frequency=1)
+    out_dir = tmp_path / "tok_mismatch"
+    train_bpe_tokenizer(
+        texts=_build_training_corpus(),
+        vocab_size=500,
+        output_dir=out_dir,
+        cfg=cfg,
+    )
+
+    vocab_path = out_dir / "vocab.json"
+    vocab = json.loads(vocab_path.read_text(encoding="utf-8"))
+    # Swap two non-special token IDs in vocab.json while leaving tokenizer.json unchanged
+    non_special = [t for t in vocab if t not in {"<pad>", "<bos>", "<eos>", "<unk>"}]
+    t1, t2 = non_special[0], non_special[1]
+    vocab[t1], vocab[t2] = vocab[t2], vocab[t1]
+    vocab_path.write_text(json.dumps(vocab, ensure_ascii=False), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="Inconsistent vocabulary"):
+        SubwordTokenizer(out_dir)

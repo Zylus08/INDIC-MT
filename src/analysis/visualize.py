@@ -19,6 +19,8 @@ import matplotlib.pyplot as plt
 import pandas as pd
 import seaborn as sns
 
+from src.analysis.stats import _extract_numeric_score
+
 CONDITION_ORDER: list[str] = ["A", "B", "C", "D"]
 CONDITION_PALETTE: dict[str, str] = {
     "A": "#4C72B0",
@@ -272,14 +274,15 @@ def plot_robustness_comparison(
     robustness_df: pd.DataFrame,
     output_path: str | Path,
 ) -> Path:
-    """Plot robustness loss (A-C vs B-D) and robustness gain (D-C).
+    """Plot robustness loss (A-C vs B-D) and robustness gain ((A-C) - (B-D)).
 
     Args:
         robustness_df: DataFrame containing ``language``, optional ``vocab_size``,
-            and robustness columns:
+            and robustness loss columns:
             - Loss under perturbation: ``loss_ac`` (or ``ac_loss``, ``A_minus_C``)
               and ``loss_bd`` (or ``bd_loss``, ``B_minus_D``).
-            - Robustness gain: ``gain`` (or ``robustness_gain``, ``D_minus_C``).
+            - Robustness gain is computed as ``(A - C) - (B - D)``
+              (i.e., ``loss_ac - loss_bd``), matching ``src.analysis.stats``.
         output_path: Destination PNG file path.
 
     Returns:
@@ -295,9 +298,8 @@ def plot_robustness_comparison(
     lang_col = _resolve_column(df, ("language", "lang"), "language")
     loss_ac_col = _resolve_column(df, ("loss_ac", "ac_loss", "A_minus_C"), "A-C robustness loss")
     loss_bd_col = _resolve_column(df, ("loss_bd", "bd_loss", "B_minus_D"), "B-D robustness loss")
-    gain_col = _resolve_column(
-        df, ("gain", "robustness_gain", "D_minus_C", "dc_gain"), "robustness gain"
-    )
+    gain_col = "_robustness_gain"
+    df[gain_col] = df[loss_ac_col].astype(float) - df[loss_bd_col].astype(float)
 
     if "vocab_size" in df.columns:
         df["group"] = df[lang_col].astype(str) + " (v" + df["vocab_size"].astype(str) + ")"
@@ -340,7 +342,7 @@ def plot_robustness_comparison(
         ax=ax_gain,
     )
     ax_gain.axhline(0.0, color="black", linewidth=0.8, linestyle="--")
-    ax_gain.set_title("Robustness Gain (D - C, Higher is Better)")
+    ax_gain.set_title("Robustness Gain ((A - C) - (B - D), Higher is Better)")
     ax_gain.set_xlabel("Language / Vocab")
     ax_gain.set_ylabel("Score Gain")
     ax_gain.tick_params(axis="x", rotation=20)
@@ -480,10 +482,12 @@ def generate_experiment_summary(
         if metrics_file is not None:
             with open(metrics_file, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            bleu = data.get("bleu", data.get("sacrebleu"))
-            chrf = data.get("chrfpp", data.get("chrf++", data.get("chrf")))
-            bleu_str = f"{float(bleu):.2f}" if isinstance(bleu, (int, float)) else "—"
-            chrf_str = f"{float(chrf):.2f}" if isinstance(chrf, (int, float)) else "—"
+            bleu_val = _extract_numeric_score(data.get("bleu", data.get("sacrebleu")))
+            chrf_val = _extract_numeric_score(
+                data.get("chrfpp", data.get("chrf++", data.get("chrf")))
+            )
+            bleu_str = f"{bleu_val:.2f}" if bleu_val is not None else "—"
+            chrf_str = f"{chrf_val:.2f}" if chrf_val is not None else "—"
             status = "completed"
             eval_completed += 1
         else:

@@ -15,7 +15,7 @@ from src.analysis.stats import (
     DEFAULT_CONDITIONS,
     DEFAULT_LANGUAGES,
     DEFAULT_VOCAB_SIZES,
-    _is_valid_number,
+    _extract_numeric_score,
 )
 from src.utils.config import LANGUAGE_METADATA
 
@@ -44,10 +44,11 @@ TABLE_4_3_2_HEADERS: list[str] = [
 
 
 def _format_score(value: Any, precision: int) -> str:
-    """Format a finite numeric score or return PENDING_TOKEN."""
-    if not _is_valid_number(value):
+    """Format a finite numeric score (flat or ``{'score': ...}``) or return PENDING_TOKEN."""
+    score = _extract_numeric_score(value)
+    if score is None:
         return PENDING_TOKEN
-    return f"{float(value):.{precision}f}"
+    return f"{score:.{precision}f}"
 
 
 def _format_language(lang: str) -> str:

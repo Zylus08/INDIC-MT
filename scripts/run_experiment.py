@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import asdict
 import sys
 from pathlib import Path
 from typing import Sequence
@@ -30,9 +31,10 @@ def _encode_pairs(
 ) -> list[tuple[list[int], list[int]]]:
     encoded: list[tuple[list[int], list[int]]] = []
     for idx, (src, tgt) in enumerate(raw_pairs):
-        pair_seed = None if seed is None else seed + idx
-        src_ids = tok.encode(src, dropout_p=dropout_p, seed=pair_seed)[: max_seq_len - 2]
-        tgt_ids = tok.encode(tgt, dropout_p=dropout_p, seed=pair_seed)[: max_seq_len - 2]
+        src_seed = None if seed is None else seed + 2 * idx
+        tgt_seed = None if seed is None else seed + 2 * idx + 1
+        src_ids = tok.encode(src, dropout_p=dropout_p, seed=src_seed)[: max_seq_len - 2]
+        tgt_ids = tok.encode(tgt, dropout_p=dropout_p, seed=tgt_seed)[: max_seq_len - 2]
         encoded.append(([tok.bos_id, *src_ids, tok.eos_id], [tok.bos_id, *tgt_ids, tok.eos_id]))
     return encoded
 
@@ -47,17 +49,22 @@ def run_training(run_spec: dict, cfg: ExperimentConfig) -> dict:
 
     dropout_p = float(run_spec["dropout_p"])
     max_len = cfg.model.max_seq_len
-    train_encoded = _encode_pairs(raw_train, tok, dropout_p=dropout_p, seed=run_spec["seed"], max_seq_len=max_len)
+    train_encoded = (
+        []
+        if dropout_p > 0.0
+        else _encode_pairs(raw_train, tok, dropout_p=0.0, max_seq_len=max_len)
+    )
     val_encoded = _encode_pairs(raw_val, tok, dropout_p=0.0, max_seq_len=max_len)
 
     def _on_epoch_start(epoch: int) -> list[tuple[list[int], list[int]]]:
         if dropout_p <= 0.0:
             return train_encoded
+        base = run_spec["seed"] + 10_000_000 + epoch * 1_000_003
         return _encode_pairs(
             raw_train,
             tok,
             dropout_p=dropout_p,
-            seed=run_spec["seed"] + epoch * 1_000_003,
+            seed=base,
             max_seq_len=max_len,
         )
 
@@ -75,6 +82,7 @@ def run_training(run_spec: dict, cfg: ExperimentConfig) -> dict:
         checkpoint_dir=run_spec["checkpoint_dir"],
         run_metadata={"run_id": run_spec["run_id"], "dropout_p": dropout_p},
         on_epoch_start=_on_epoch_start,
+        tokenizer_fingerprint=tok.fingerprint,
     )
     last_ckpt = Path(run_spec["checkpoint_dir"]) / "last.pt"
     resume_path = last_ckpt if last_ckpt.exists() else None
@@ -90,6 +98,22 @@ def run_evaluation(eval_spec: dict, cfg: ExperimentConfig) -> tuple[dict, list[d
         config=cfg.model,
     )
     ckpt = torch.load(eval_spec["checkpoint_path"], map_location=device, weights_only=False)
+
+    ckpt_fp = ckpt.get("tokenizer_fingerprint")
+    if not ckpt_fp or ckpt_fp != tok.fingerprint:
+        raise ValueError(
+            f"Checkpoint tokenizer_fingerprint mismatch for '{eval_spec['checkpoint_path']}': "
+            f"checkpoint={ckpt_fp!r}, tokenizer={tok.fingerprint!r}."
+        )
+
+    ckpt_model_cfg = ckpt.get("config", {}).get("model")
+    expected_model_cfg = asdict(cfg.model)
+    if ckpt_model_cfg != expected_model_cfg:
+        raise ValueError(
+            f"Checkpoint model config mismatch for '{eval_spec['checkpoint_path']}': "
+            f"checkpoint={ckpt_model_cfg!r}, expected={expected_model_cfg!r}."
+        )
+
     state_dict = ckpt["model"] if "model" in ckpt else ckpt["model_state_dict"]
     model.load_state_dict(state_dict)
     model.to(device)

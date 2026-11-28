@@ -111,6 +111,17 @@ def get_run_progress(run_spec: dict[str, Any], cfg: ExperimentConfig) -> dict[st
     }
 
 
+def _is_valid_checkpoint(ckpt_path: Path) -> bool:
+    """Return True if ``ckpt_path`` exists, is non-empty, and loads cleanly as a dict."""
+    if not ckpt_path.exists() or ckpt_path.stat().st_size == 0:
+        return False
+    try:
+        payload = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    except Exception:
+        return False
+    return isinstance(payload, dict)
+
+
 def is_training_complete(
     run_spec: dict,
     max_steps: int,
@@ -121,28 +132,43 @@ def is_training_complete(
     ckpt = ckpt_dir / "last.pt"
     best_ckpt = ckpt_dir / "best.pt"
     log_path = ckpt_dir / "train_log.jsonl"
-    if not ckpt.exists() or ckpt.stat().st_size == 0:
+    if not _is_valid_checkpoint(ckpt):
         return False
 
     last_step, has_val_event, _, is_valid = _read_train_log_stats(log_path)
     if not is_valid:
         return False
 
-    if (require_best or has_val_event) and (
-        not best_ckpt.exists() or best_ckpt.stat().st_size == 0
-    ):
+    if (require_best or has_val_event) and not _is_valid_checkpoint(best_ckpt):
         return False
 
     return last_step >= max_steps
 
 
 def is_eval_complete(eval_spec: dict) -> bool:
-    """Return True only if prediction file exists and metrics JSON has bleu & chrfpp."""
+    """Return True only if prediction JSONL has >=1 valid record and metrics JSON has bleu & chrfpp."""
     metrics_path = Path(eval_spec["metrics_path"])
     prediction_path = Path(eval_spec["prediction_path"])
     if not metrics_path.exists() or metrics_path.stat().st_size == 0:
         return False
     if not prediction_path.exists() or prediction_path.stat().st_size == 0:
+        return False
+
+    has_valid_prediction = False
+    try:
+        with open(prediction_path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                rec = json.loads(line)
+                if isinstance(rec, dict) and all(k in rec for k in ("src", "ref", "hyp")):
+                    has_valid_prediction = True
+                    break
+    except (OSError, json.JSONDecodeError, ValueError, TypeError):
+        return False
+
+    if not has_valid_prediction:
         return False
 
     try:
@@ -250,7 +276,7 @@ def validate_experiment_isolation(
         )
 
 
-def _load_from_pilot_qualification(path: Path) -> tuple[float, float | None, str] | None:
+def _load_from_pilot_qualification(path: Path) -> tuple[float, float | None, float | None, str] | None:
     if not path.exists() or path.stat().st_size == 0:
         return None
     try:
@@ -259,17 +285,20 @@ def _load_from_pilot_qualification(path: Path) -> tuple[float, float | None, str
         return None
     if not isinstance(data, dict):
         return None
-    tok_s = data.get("throughput", {}).get("mean_tokens_per_sec")
+    throughput = data.get("throughput", {})
+    tok_s = throughput.get("mean_tokens_per_sec")
+    steps_s = throughput.get("mean_steps_per_sec")
+    steps_s_val = float(steps_s) if isinstance(steps_s, (int, float)) and steps_s > 0 else None
     if isinstance(tok_s, (int, float)) and tok_s > 0:
         eval_sec = data.get("evaluation_throughput_flores_dev_100", {}).get(
             "est_full_devtest_1012_sec"
         )
         eval_sec_val = float(eval_sec) if isinstance(eval_sec, (int, float)) and eval_sec > 0 else None
-        return float(tok_s), eval_sec_val, str(path.name)
+        return float(tok_s), steps_s_val, eval_sec_val, str(path.name)
     return None
 
 
-def _load_from_gpu_benchmark(path: Path, cfg: ExperimentConfig) -> tuple[float, float | None, str] | None:
+def _load_from_gpu_benchmark(path: Path, cfg: ExperimentConfig) -> tuple[float, float | None, float | None, str] | None:
     if not path.exists() or path.stat().st_size == 0:
         return None
     try:
@@ -298,11 +327,18 @@ def _load_from_gpu_benchmark(path: Path, cfg: ExperimentConfig) -> tuple[float, 
     ]
     prec_only = [r for r in ok_rows if r.get("precision") == target_prec]
     chosen = exact[0] if exact else (prec_only[-1] if prec_only else ok_rows[-1])
-    return float(chosen["tokens_per_sec"]), None, str(path.name)
+    step_ms = chosen.get("mean_step_time_ms")
+    grad_accum = max(1, int(cfg.training.grad_accum_steps))
+    steps_s_val = (
+        1000.0 / (float(step_ms) * grad_accum)
+        if isinstance(step_ms, (int, float)) and step_ms > 0
+        else None
+    )
+    return float(chosen["tokens_per_sec"]), steps_s_val, None, str(path.name)
 
 
-def load_measured_throughput(cfg: ExperimentConfig) -> tuple[float, float | None, str]:
-    """Load measured tokens/sec (and optional eval sec/run) from qualification or benchmark manifests."""
+def load_measured_throughput_details(cfg: ExperimentConfig) -> tuple[float, float | None, float | None, str]:
+    """Load measured tokens/sec, optional steps/sec, optional eval sec/run, and source name."""
     manifest_dirs = [Path(cfg.manifests_dir)]
     default_dir = Path("artifacts/manifests")
     if manifest_dirs[0].resolve() != default_dir.resolve():
@@ -316,7 +352,13 @@ def load_measured_throughput(cfg: ExperimentConfig) -> tuple[float, float | None
         if bench is not None:
             return bench
 
-    return DEFAULT_FALLBACK_TOKENS_PER_SEC, None, "fallback_default"
+    return DEFAULT_FALLBACK_TOKENS_PER_SEC, None, None, "fallback_default"
+
+
+def load_measured_throughput(cfg: ExperimentConfig) -> tuple[float, float | None, str]:
+    """Load measured tokens/sec (and optional eval sec/run) from qualification or benchmark manifests."""
+    tok_s, _, eval_sec, source = load_measured_throughput_details(cfg)
+    return tok_s, eval_sec, source
 
 
 def compute_scheduler_eta(
@@ -326,9 +368,14 @@ def compute_scheduler_eta(
     *,
     eval_only: bool = False,
 ) -> dict[str, Any]:
-    """Estimate remaining training and evaluation hours using measured throughput."""
-    tokens_per_sec, eval_sec_per_run, source = load_measured_throughput(cfg)
-    full_run_est = estimate_experiment_hours(tokens_per_sec, cfg, num_train_runs=1)
+    """Estimate remaining training and evaluation hours using consistent step/non-pad-token units."""
+    tokens_per_sec, steps_per_sec, eval_sec_per_run, source = load_measured_throughput_details(cfg)
+    full_run_est = estimate_experiment_hours(
+        tokens_per_sec,
+        cfg,
+        num_train_runs=1,
+        measured_steps_per_sec=steps_per_sec,
+    )
     per_run_hours = float(full_run_est["per_run_hours"])
 
     max_steps = max(1, int(cfg.training.max_steps))
@@ -350,6 +397,9 @@ def compute_scheduler_eta(
 
     return {
         "throughput_tokens_per_sec": round(tokens_per_sec, 2),
+        "throughput_steps_per_sec": round(float(full_run_est["effective_steps_per_sec"]), 3),
+        "throughput_unit": full_run_est["throughput_unit"],
+        "estimation_basis": full_run_est["estimation_basis"],
         "throughput_source": source,
         "train_eta_hours": round(train_hours, 2),
         "eval_eta_hours": round(eval_hours, 2),
@@ -378,6 +428,8 @@ def _run_pending_evals(
     eval_runs: list[dict[str, Any]],
     config_path: str,
     *,
+    train_runs_by_id: dict[str, dict[str, Any]] | None = None,
+    max_steps: int | None = None,
     warn_missing: bool = True,
     quiet_skip: bool = False,
 ) -> None:
@@ -386,6 +438,15 @@ def _run_pending_evals(
             if not quiet_skip:
                 print(f"[SKIP] Eval {e['eval_id']} already complete.")
             continue
+        if train_runs_by_id is not None and max_steps is not None:
+            train_run = train_runs_by_id.get(e["train_run_id"])
+            if train_run is None or not is_training_complete(train_run, max_steps):
+                if warn_missing:
+                    print(
+                        f"[WAIT] Eval {e['eval_id']} waiting for complete training run "
+                        f"{e['train_run_id']}."
+                    )
+                continue
         if not Path(e["checkpoint_path"]).exists():
             if warn_missing:
                 print(f"[WAIT] Eval {e['eval_id']} missing checkpoint {e['checkpoint_path']}.")
@@ -475,15 +536,37 @@ def main(argv: list[str] | None = None) -> None:
         )
         raise SystemExit(1)
 
+    train_runs_by_id = {r["run_id"]: r for r in train_runs}
     if args.order == "eval-first":
-        _run_pending_evals(eval_runs, args.config, warn_missing=args.eval_only, quiet_skip=False)
+        _run_pending_evals(
+            eval_runs,
+            args.config,
+            train_runs_by_id=train_runs_by_id,
+            max_steps=cfg.training.max_steps,
+            warn_missing=args.eval_only,
+            quiet_skip=False,
+        )
         if not args.eval_only:
             _run_pending_trains(train_runs, args.config, cfg.training.max_steps)
-            _run_pending_evals(eval_runs, args.config, warn_missing=True, quiet_skip=True)
+            _run_pending_evals(
+                eval_runs,
+                args.config,
+                train_runs_by_id=train_runs_by_id,
+                max_steps=cfg.training.max_steps,
+                warn_missing=True,
+                quiet_skip=True,
+            )
     else:
         if not args.eval_only:
             _run_pending_trains(train_runs, args.config, cfg.training.max_steps)
-        _run_pending_evals(eval_runs, args.config, warn_missing=True, quiet_skip=False)
+        _run_pending_evals(
+            eval_runs,
+            args.config,
+            train_runs_by_id=train_runs_by_id,
+            max_steps=cfg.training.max_steps,
+            warn_missing=True,
+            quiet_skip=False,
+        )
 
 
 if __name__ == "__main__":

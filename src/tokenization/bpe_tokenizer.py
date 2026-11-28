@@ -9,6 +9,7 @@ deterministically seeded) encoding with exact NFC round-trip decoding.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import random
 import unicodedata
@@ -102,6 +103,68 @@ def _build_decoder(byte_fallback: bool, prepend_scheme: str) -> decoders.Decoder
     return metaspace_dec
 
 
+def compute_tokenizer_fingerprint(tokenizer_dir: str | Path) -> str:
+    """Compute a deterministic SHA-256 hex digest for a saved tokenizer directory.
+
+    Hashes a canonical JSON representation of:
+    - ``vocab.json`` (exact token -> ID mapping)
+    - ``merges.txt`` (exact merge lines)
+    - normalized ``meta.json`` fields (``special_tokens``, ``unk_token``,
+      ``byte_fallback``, ``prepend_scheme``, ``normalization``, ``actual_vocab_size``)
+
+    Mutable metadata fields such as ``fingerprint`` and ``created_at`` are
+    excluded so that frozen tokenizers produce identical fingerprints before
+    and after recording ``fingerprint`` in ``meta.json``.
+    """
+    tok_dir = Path(tokenizer_dir)
+    vocab_path = tok_dir / "vocab.json"
+    merges_path = tok_dir / "merges.txt"
+    meta_path = tok_dir / "meta.json"
+
+    if not vocab_path.exists() or not merges_path.exists():
+        raise FileNotFoundError(
+            f"Expected vocab.json and merges.txt in {tok_dir}"
+        )
+
+    with open(vocab_path, "r", encoding="utf-8") as f:
+        vocab: dict[str, int] = json.load(f)
+    with open(merges_path, "r", encoding="utf-8") as f:
+        merges_lines: list[str] = f.read().splitlines()
+
+    if meta_path.exists():
+        with open(meta_path, "r", encoding="utf-8") as f:
+            raw_meta: dict = json.load(f)
+    else:
+        raw_meta = {}
+
+    byte_fallback = raw_meta.get("byte_fallback", "<0x00>" in vocab)
+    normalized_meta = {
+        "special_tokens": raw_meta.get(
+            "special_tokens", ["<pad>", "<bos>", "<eos>", "<unk>"]
+        ),
+        "unk_token": raw_meta.get("unk_token", "<unk>"),
+        "byte_fallback": byte_fallback,
+        "prepend_scheme": raw_meta.get(
+            "prepend_scheme", "never" if byte_fallback else "always"
+        ),
+        "normalization": raw_meta.get("normalization", "NFC"),
+        "actual_vocab_size": raw_meta.get("actual_vocab_size", len(vocab)),
+    }
+
+    payload = {
+        "vocab": vocab,
+        "merges": merges_lines,
+        "meta": normalized_meta,
+    }
+    canonical_json = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
+
+
 def train_bpe_tokenizer(
     texts: Iterable[str],
     vocab_size: int,
@@ -185,7 +248,12 @@ def train_bpe_tokenizer(
         "prepend_scheme": prepend_scheme,
         "byte_fallback": True,
     }
-    with open(out_path / "meta.json", "w", encoding="utf-8") as f:
+    meta_path = out_path / "meta.json"
+    with open(meta_path, "w", encoding="utf-8") as f:
+        json.dump(meta, f, indent=2)
+
+    meta["fingerprint"] = compute_tokenizer_fingerprint(out_path)
+    with open(meta_path, "w", encoding="utf-8") as f:
         json.dump(meta, f, indent=2)
 
     return out_path
@@ -230,6 +298,13 @@ class SubwordTokenizer:
 
         if tokenizer_json_path.exists():
             self._canonical_tokenizer = Tokenizer.from_file(str(tokenizer_json_path))
+            canonical_vocab = self._canonical_tokenizer.get_vocab()
+            if canonical_vocab != self.vocab:
+                raise ValueError(
+                    f"Inconsistent vocabulary between tokenizer.json and vocab.json in "
+                    f"{self.tokenizer_dir}: tokenizer.json has {len(canonical_vocab)} entries, "
+                    f"vocab.json has {len(self.vocab)} entries."
+                )
         else:
             bpe_vocab, bpe_merges = models.BPE.read_file(
                 str(vocab_path), str(merges_path)
@@ -261,6 +336,27 @@ class SubwordTokenizer:
         self.bos_id: int = self._resolve_special_id("<bos>", 1)
         self.eos_id: int = self._resolve_special_id("<eos>", 2)
         self.unk_id: int = self._resolve_special_id(self.unk_token, 3)
+        self._fingerprint: str = compute_tokenizer_fingerprint(self.tokenizer_dir)
+
+    @property
+    def fingerprint(self) -> str:
+        """Deterministic SHA-256 hex digest identifying this tokenizer's artifacts."""
+        return self._fingerprint
+
+    def verify_compatibility(self, expected_fingerprint: str) -> None:
+        """Verify that this tokenizer matches ``expected_fingerprint``.
+
+        Raises ``ValueError`` if ``expected_fingerprint`` is empty or does not match.
+        """
+        if not expected_fingerprint:
+            raise ValueError(
+                "expected_fingerprint must be a non-empty SHA-256 hex digest."
+            )
+        if self._fingerprint != expected_fingerprint:
+            raise ValueError(
+                f"Tokenizer fingerprint mismatch for {self.tokenizer_dir}: "
+                f"expected {expected_fingerprint}, got {self._fingerprint}."
+            )
 
     @classmethod
     def from_dir(cls, tokenizer_dir: str | Path) -> SubwordTokenizer:

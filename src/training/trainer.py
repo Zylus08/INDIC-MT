@@ -160,6 +160,7 @@ class Trainer:
         scheduler_type: str = "inverse_sqrt",
         run_metadata: dict[str, Any] | None = None,
         on_epoch_start: Callable[[int], Sequence[tuple[Sequence[int], Sequence[int]]]] | None = None,
+        tokenizer_fingerprint: str | None = None,
     ) -> None:
         self.cfg = cfg
         tcfg = cfg.training
@@ -183,6 +184,7 @@ class Trainer:
         self.pad_id = int(pad_id)
         self.on_epoch_start = on_epoch_start
         self.run_metadata = dict(run_metadata or {})
+        self.tokenizer_fingerprint = tokenizer_fingerprint
 
         self.checkpoint_dir = Path(checkpoint_dir or tcfg.checkpoint_dir)
         self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
@@ -227,10 +229,18 @@ class Trainer:
         )
 
         self._forward_params = set(inspect.signature(self.model.forward).parameters)
+        self._active_microbatch_tokens: int | None = None
         self.global_step = 0
         self.epoch = 0
         self._epoch_batch_idx = 0
         self.best_val_loss = float("inf")
+        self.total_non_pad_src_tokens = 0
+        self.total_non_pad_tgt_tokens = 0
+        self.total_padded_tokens = 0
+        self.total_samples_processed = 0
+        self.total_microbatches = 0
+        self.total_oom_recoveries = 0
+        self.total_train_wall_sec = 0.0
 
     def _call_model(self, batch: dict[str, Tensor]) -> Tensor:
         src = batch["src"]
@@ -309,18 +319,45 @@ class Trainer:
             "config": self.cfg.to_dict(),
             "optimization_budget": get_optimization_budget(self.cfg),
             "run_metadata": self.run_metadata,
+            "tokenizer_fingerprint": self.tokenizer_fingerprint,
+            "total_non_pad_src_tokens": self.total_non_pad_src_tokens,
+            "total_non_pad_tgt_tokens": self.total_non_pad_tgt_tokens,
+            "total_padded_tokens": self.total_padded_tokens,
+            "total_samples_processed": self.total_samples_processed,
+            "total_microbatches": self.total_microbatches,
+            "total_oom_recoveries": self.total_oom_recoveries,
+            "total_train_wall_sec": self.total_train_wall_sec,
         }
         torch.save(payload, tmp_path)
         os.replace(tmp_path, ckpt_path)
         return ckpt_path
 
-    def resume_from_checkpoint(self, checkpoint_path: str | Path) -> None:
+    def resume_from_checkpoint(
+        self,
+        checkpoint_path: str | Path,
+        allow_missing_fingerprint: bool = False,
+    ) -> None:
         """Restore model, optimizer, scheduler, scaler, counters, and RNG states."""
         payload = torch.load(
             checkpoint_path,
             map_location=self.device,
             weights_only=False,
         )
+        if self.tokenizer_fingerprint is not None:
+            ckpt_fp = payload.get("tokenizer_fingerprint")
+            if ckpt_fp is None:
+                if not allow_missing_fingerprint:
+                    raise ValueError(
+                        "Checkpoint is missing 'tokenizer_fingerprint' while trainer "
+                        f"requires {self.tokenizer_fingerprint!r}. Pass "
+                        "allow_missing_fingerprint=True to override."
+                    )
+            elif ckpt_fp != self.tokenizer_fingerprint:
+                raise ValueError(
+                    f"Tokenizer fingerprint mismatch: checkpoint has {ckpt_fp!r}, "
+                    f"expected {self.tokenizer_fingerprint!r}."
+                )
+
         self.model.load_state_dict(payload["model"])
         self.optimizer.load_state_dict(payload["optimizer"])
         self.scheduler.load_state_dict(payload["scheduler"])
@@ -330,6 +367,13 @@ class Trainer:
         self.epoch = int(payload["epoch"])
         self._epoch_batch_idx = int(payload.get("epoch_batch_idx", 0))
         self.best_val_loss = float(payload.get("best_val_loss", float("inf")))
+        self.total_non_pad_src_tokens = int(payload.get("total_non_pad_src_tokens", 0))
+        self.total_non_pad_tgt_tokens = int(payload.get("total_non_pad_tgt_tokens", 0))
+        self.total_padded_tokens = int(payload.get("total_padded_tokens", 0))
+        self.total_samples_processed = int(payload.get("total_samples_processed", 0))
+        self.total_microbatches = int(payload.get("total_microbatches", 0))
+        self.total_oom_recoveries = int(payload.get("total_oom_recoveries", 0))
+        self.total_train_wall_sec = float(payload.get("total_train_wall_sec", 0.0))
         if "rng_state" in payload:
             _restore_rng_state(payload["rng_state"])
 
@@ -393,8 +437,15 @@ class Trainer:
         window_steps = 0
         window_tokens = 0
         window_start_time = time.perf_counter()
+        wall_anchor = window_start_time
         last_val_loss: float | None = None
         last_eval_step = -1
+
+        def _flush_wall_time() -> None:
+            nonlocal wall_anchor
+            now = time.perf_counter()
+            self.total_train_wall_sec += max(0.0, now - wall_anchor)
+            wall_anchor = now
 
         while self.global_step < tcfg.max_steps:
             if self.on_epoch_start is not None:
@@ -410,21 +461,35 @@ class Trainer:
             for batch_idx, raw_batch in enumerate(loader):
                 if batch_idx < batches_to_skip:
                     continue
-                self._epoch_batch_idx = batch_idx + 1
-                batch = self._move_batch(raw_batch)
-                non_pad_tokens = int(batch["tgt_out"].ne(self.pad_id).sum().item())
+
+                non_pad_src_tokens = int((~raw_batch["src_pad_mask"]).sum().item())
+                non_pad_tgt_tokens = int(raw_batch["tgt_out"].ne(self.pad_id).sum().item())
+                padded_tokens = (
+                    int(raw_batch["src"].numel()) - non_pad_src_tokens
+                ) + (
+                    int(raw_batch["tgt_out"].numel()) - non_pad_tgt_tokens
+                )
+                batch_samples = int(raw_batch["src"].size(0))
 
                 accum_loss += self._run_microbatch_with_oom_recovery(
-                    batch,
+                    raw_batch,
                     grad_accum_steps=tcfg.grad_accum_steps,
                     can_zero_grad=(micro_step % tcfg.grad_accum_steps == 0),
                 )
-                window_tokens += non_pad_tokens
+                self._epoch_batch_idx = batch_idx + 1
+                self.total_non_pad_src_tokens += non_pad_src_tokens
+                self.total_non_pad_tgt_tokens += non_pad_tgt_tokens
+                self.total_padded_tokens += padded_tokens
+                self.total_samples_processed += batch_samples
+                self.total_microbatches += 1
+
+                window_tokens += non_pad_tgt_tokens
                 micro_step += 1
 
                 if micro_step % tcfg.grad_accum_steps != 0:
                     continue
 
+                scale_before = self.scaler.get_scale()
                 self.scaler.unscale_(self.optimizer)
                 grad_norm = float(
                     torch.nn.utils.clip_grad_norm_(
@@ -435,8 +500,29 @@ class Trainer:
                 self.scaler.step(self.optimizer)
                 self.scaler.update()
                 self.optimizer.zero_grad(set_to_none=True)
-                self.scheduler.step()
 
+                amp_skipped = (
+                    self.scaler.is_enabled() and self.scaler.get_scale() < scale_before
+                )
+                if amp_skipped:
+                    self._append_log(
+                        {
+                            "event": "amp_overflow_skip",
+                            "step": self.global_step,
+                            "epoch": self.epoch,
+                            "scale_before": float(scale_before),
+                            "scale_after": float(self.scaler.get_scale()),
+                            "grad_norm": (
+                                round(grad_norm, 6)
+                                if math.isfinite(grad_norm)
+                                else str(grad_norm)
+                            ),
+                        }
+                    )
+                    accum_loss = 0.0
+                    continue
+
+                self.scheduler.step()
                 self.global_step += 1
                 step_loss = accum_loss / float(tcfg.grad_accum_steps)
                 accum_loss = 0.0
@@ -447,6 +533,7 @@ class Trainer:
                     self.global_step % tcfg.log_every_steps == 0
                     or self.global_step == tcfg.max_steps
                 ):
+                    _flush_wall_time()
                     elapsed = max(1e-6, time.perf_counter() - window_start_time)
                     avg_loss = window_loss / float(max(1, window_steps))
                     record = {
@@ -458,6 +545,13 @@ class Trainer:
                         "grad_norm": round(grad_norm, 6),
                         "step_time_sec": round(elapsed / float(max(1, window_steps)), 6),
                         "tokens_per_sec": round(float(window_tokens) / elapsed, 2),
+                        "total_non_pad_src_tokens": self.total_non_pad_src_tokens,
+                        "total_non_pad_tgt_tokens": self.total_non_pad_tgt_tokens,
+                        "total_padded_tokens": self.total_padded_tokens,
+                        "total_samples_processed": self.total_samples_processed,
+                        "total_microbatches": self.total_microbatches,
+                        "total_oom_recoveries": self.total_oom_recoveries,
+                        "total_train_wall_sec": round(self.total_train_wall_sec, 6),
                         **_get_resource_metrics(self.device),
                     }
                     self._append_log(record)
@@ -472,9 +566,12 @@ class Trainer:
                 ):
                     last_val_loss = self._run_validation_step()
                     last_eval_step = self.global_step
+                    window_start_time = time.perf_counter()
 
                 if self.global_step % tcfg.save_every_steps == 0:
+                    _flush_wall_time()
                     self.save_checkpoint("last.pt")
+                    window_start_time = time.perf_counter()
 
                 if self.global_step >= tcfg.max_steps:
                     break
@@ -486,6 +583,7 @@ class Trainer:
         if self.val_pairs is not None and last_eval_step != self.global_step:
             last_val_loss = self._run_validation_step()
 
+        _flush_wall_time()
         last_ckpt = self.save_checkpoint("last.pt")
         return {
             "final_step": self.global_step,
@@ -495,7 +593,31 @@ class Trainer:
             "last_checkpoint": str(last_ckpt),
             "best_checkpoint": str(self.checkpoint_dir / "best.pt"),
             "log_path": str(self.log_path),
+            "total_non_pad_src_tokens": self.total_non_pad_src_tokens,
+            "total_non_pad_tgt_tokens": self.total_non_pad_tgt_tokens,
+            "total_padded_tokens": self.total_padded_tokens,
+            "total_samples_processed": self.total_samples_processed,
+            "total_microbatches": self.total_microbatches,
+            "total_oom_recoveries": self.total_oom_recoveries,
+            "total_train_wall_sec": round(self.total_train_wall_sec, 6),
         }
+
+    def _snapshot_grads_cpu(self) -> dict[int, Tensor | None]:
+        return {
+            id(p): (p.grad.detach().cpu().clone() if p.grad is not None else None)
+            for p in self.model.parameters()
+            if p.requires_grad
+        }
+
+    def _restore_grads_from_cpu(self, snapshot: dict[int, Tensor | None]) -> None:
+        for p in self.model.parameters():
+            if not p.requires_grad:
+                continue
+            snap = snapshot.get(id(p))
+            if snap is None:
+                p.grad = None
+            else:
+                p.grad = snap.to(device=p.device, dtype=p.dtype)
 
     def _try_microbatch(
         self,
@@ -505,6 +627,19 @@ class Trainer:
         split_divisor: int,
     ) -> float:
         """Execute a single forward/backward pass for a micro-batch."""
+        del split_divisor  # Token-weighted loss uses total_microbatch_tokens instead.
+        batch = self._move_batch(batch)
+        sub_tokens = int(batch["tgt_out"].ne(self.pad_id).sum().item())
+        if sub_tokens == 0:
+            return 0.0
+
+        total_tokens = (
+            self._active_microbatch_tokens
+            if self._active_microbatch_tokens is not None
+            else sub_tokens
+        )
+        weight = float(sub_tokens) / float(max(1, total_tokens))
+
         with torch.amp.autocast(
             device_type=self.device.type,
             dtype=self.amp_dtype,
@@ -515,9 +650,9 @@ class Trainer:
                 logits.reshape(-1, logits.size(-1)),
                 batch["tgt_out"].reshape(-1),
             )
-        scaled_loss = loss / float(grad_accum_steps * split_divisor)
+        scaled_loss = loss * (weight / float(grad_accum_steps))
         self.scaler.scale(scaled_loss).backward()
-        return float(loss.item()) / float(split_divisor)
+        return float(loss.item()) * weight
 
     def _run_microbatch_with_oom_recovery(
         self,
@@ -528,62 +663,92 @@ class Trainer:
     ) -> float:
         """Run forward/backward on a micro-batch, splitting in half on CUDA OOM.
 
-        Preserves the exact effective gradient and token budget per optimizer step
-        by scaling each sub-batch's loss by ``1 / (grad_accum_steps * split_divisor)``.
+        Preserves exact token-weighted gradients and RNG state across OOM splits,
+        and snapshots prior ``.grad`` tensors on CPU when ``allow_zero_grad=False``
+        so mid-backward OOMs never partially or doubly accumulate gradients.
         Re-raises if the micro-batch already has size ``<= 1``.
         """
+        total_microbatch_tokens = int(batch["tgt_out"].ne(self.pad_id).sum().item())
+        prev_active_tokens = self._active_microbatch_tokens
+        self._active_microbatch_tokens = total_microbatch_tokens
+
         total_loss = 0.0
         pending: list[tuple[dict[str, Tensor], int, bool]] = [
             (batch, 1, can_zero_grad)
         ]
 
-        while pending:
-            sub_batch, split_divisor, allow_zero_grad = pending.pop()
-            batch_size = int(next(iter(sub_batch.values())).size(0))
-            oom_exc: BaseException | None = None
-            try:
-                total_loss += self._try_microbatch(
-                    sub_batch,
-                    grad_accum_steps=grad_accum_steps,
-                    split_divisor=split_divisor,
+        try:
+            while pending:
+                sub_batch, split_divisor, allow_zero_grad = pending.pop()
+                batch_size = int(next(iter(sub_batch.values())).size(0))
+                torch_rng_state = torch.get_rng_state()
+                cuda_rng_state = (
+                    torch.cuda.get_rng_state(self.device)
+                    if self.device.type == "cuda" and torch.cuda.is_available()
+                    else None
                 )
-                continue
-            except Exception as exc:
-                if not _is_cuda_oom(exc) or batch_size <= 1:
-                    raise
-                oom_exc = exc
+                grad_snapshot = (
+                    None if allow_zero_grad else self._snapshot_grads_cpu()
+                )
+                oom_exc: BaseException | None = None
+                try:
+                    total_loss += self._try_microbatch(
+                        sub_batch,
+                        grad_accum_steps=grad_accum_steps,
+                        split_divisor=split_divisor,
+                    )
+                    del grad_snapshot
+                    continue
+                except Exception as exc:
+                    if not _is_cuda_oom(exc) or batch_size <= 1:
+                        raise
+                    oom_exc = exc
 
-            # Release traceback/autograd references outside the except block
-            # before emptying the CUDA cache and retrying smaller halves.
-            del oom_exc
-            if allow_zero_grad:
+                # Release traceback/autograd references outside the except block
+                # before emptying the CUDA cache and retrying smaller halves.
+                del oom_exc
                 self.optimizer.zero_grad(set_to_none=True)
-            gc.collect()
-            if self.device.type == "cuda" and torch.cuda.is_available():
-                torch.cuda.empty_cache()
+                gc.collect()
+                if self.device.type == "cuda" and torch.cuda.is_available():
+                    torch.cuda.empty_cache()
 
-            first_half, second_half = _split_batch(sub_batch)
-            next_divisor = split_divisor * 2
-            mid = batch_size // 2
-            warnings.warn(
-                f"CUDA OOM on micro-batch size {batch_size} at step {self.global_step}; "
-                f"splitting into ({mid}, {batch_size - mid}) with divisor={next_divisor}.",
-                RuntimeWarning,
-                stacklevel=2,
-            )
-            self._append_log(
-                {
-                    "event": "oom_recovery",
-                    "step": self.global_step,
-                    "epoch": self.epoch,
-                    "batch_size": batch_size,
-                    "split_sizes": [mid, batch_size - mid],
-                    "split_divisor": next_divisor,
-                }
-            )
-            # Push second half first so first half executes next (LIFO stack).
-            pending.append((second_half, next_divisor, False))
-            pending.append((first_half, next_divisor, allow_zero_grad))
+                if grad_snapshot is not None:
+                    self._restore_grads_from_cpu(grad_snapshot)
+                    del grad_snapshot
+
+                torch.set_rng_state(torch_rng_state)
+                if (
+                    cuda_rng_state is not None
+                    and self.device.type == "cuda"
+                    and torch.cuda.is_available()
+                ):
+                    torch.cuda.set_rng_state(cuda_rng_state, self.device)
+
+                self.total_oom_recoveries += 1
+                first_half, second_half = _split_batch(sub_batch)
+                next_divisor = split_divisor * 2
+                mid = batch_size // 2
+                warnings.warn(
+                    f"CUDA OOM on micro-batch size {batch_size} at step {self.global_step}; "
+                    f"splitting into ({mid}, {batch_size - mid}) with divisor={next_divisor}.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                self._append_log(
+                    {
+                        "event": "oom_recovery",
+                        "step": self.global_step,
+                        "epoch": self.epoch,
+                        "batch_size": batch_size,
+                        "split_sizes": [mid, batch_size - mid],
+                        "split_divisor": next_divisor,
+                    }
+                )
+                # Push second half first so first half executes next (LIFO stack).
+                pending.append((second_half, next_divisor, False))
+                pending.append((first_half, next_divisor, allow_zero_grad))
+        finally:
+            self._active_microbatch_tokens = prev_active_tokens
 
         return total_loss
 

@@ -76,9 +76,9 @@ def _make_test_config(tmp_path: Path, *, max_steps: int = 4) -> tuple[Experiment
 def _write_complete_train(run_spec: dict, max_steps: int, *, include_best: bool = True) -> None:
     ckpt_dir = Path(run_spec["checkpoint_dir"])
     ckpt_dir.mkdir(parents=True, exist_ok=True)
-    (ckpt_dir / "last.pt").write_bytes(b"ckpt-last")
+    torch.save({"step": max_steps, "model": {}}, ckpt_dir / "last.pt")
     if include_best:
-        (ckpt_dir / "best.pt").write_bytes(b"ckpt-best")
+        torch.save({"step": max_steps, "model": {}}, ckpt_dir / "best.pt")
     with open(ckpt_dir / "train_log.jsonl", "w", encoding="utf-8") as f:
         f.write(json.dumps({"event": "train", "step": max_steps, "loss": 1.0}) + "\n")
         f.write(json.dumps({"event": "val", "step": max_steps, "val_loss": 1.0}) + "\n")
@@ -89,7 +89,10 @@ def _write_complete_eval(eval_spec: dict) -> None:
     met_path = Path(eval_spec["metrics_path"])
     pred_path.parent.mkdir(parents=True, exist_ok=True)
     met_path.parent.mkdir(parents=True, exist_ok=True)
-    pred_path.write_text(json.dumps({"id": 0, "hyp": "ok"}) + "\n", encoding="utf-8")
+    pred_path.write_text(
+        json.dumps({"id": 0, "src": "hello", "ref": "नमस्ते", "hyp": "ok"}) + "\n",
+        encoding="utf-8",
+    )
     met_path.write_text(
         json.dumps({"eval_id": eval_spec["eval_id"], "bleu": {"score": 12.3}, "chrfpp": {"score": 34.5}}),
         encoding="utf-8",
@@ -163,8 +166,8 @@ def test_partial_and_corrupt_runs_not_marked_complete(tmp_path: Path) -> None:
     assert not run_scheduler.is_training_complete(run_spec, max_steps=10)
 
     # Partial run: step < max_steps
-    (ckpt_dir / "last.pt").write_bytes(b"last")
-    (ckpt_dir / "best.pt").write_bytes(b"best")
+    torch.save({"step": 6, "model": {}}, ckpt_dir / "last.pt")
+    torch.save({"step": 6, "model": {}}, ckpt_dir / "best.pt")
     (ckpt_dir / "train_log.jsonl").write_text(
         json.dumps({"event": "train", "step": 6}) + "\n",
         encoding="utf-8",
@@ -193,7 +196,7 @@ def test_partial_and_corrupt_runs_not_marked_complete(tmp_path: Path) -> None:
     assert run_scheduler.is_training_complete(run_spec, max_steps=10, require_best=False)
 
     # With best.pt -> complete under default require_best=True
-    (ckpt_dir / "best.pt").write_bytes(b"best")
+    torch.save({"step": 10, "model": {}}, ckpt_dir / "best.pt")
     assert run_scheduler.is_training_complete(run_spec, max_steps=10)
 
     # Eval completion checks
@@ -203,7 +206,7 @@ def test_partial_and_corrupt_runs_not_marked_complete(tmp_path: Path) -> None:
 
     assert not run_scheduler.is_eval_complete(eval_spec)
 
-    pred_path.write_text('{"id": 0}\n', encoding="utf-8")
+    pred_path.write_text('{"id": 0, "src": "s", "ref": "r", "hyp": "h"}\n', encoding="utf-8")
     met_path.write_text("{corrupt", encoding="utf-8")
     assert not run_scheduler.is_eval_complete(eval_spec)
 

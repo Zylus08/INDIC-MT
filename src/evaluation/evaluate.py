@@ -6,6 +6,7 @@ from contextlib import nullcontext
 import inspect
 import json
 import math
+import os
 import unicodedata
 from pathlib import Path
 from typing import Any, Iterable
@@ -303,23 +304,41 @@ def _beam_search_decode(
     return out
 
 
-def export_predictions_jsonl(records: list[dict[str, Any]], output_path: str | Path) -> Path:
-    """Export per-sentence evaluation predictions and diagnostics to JSONL."""
+def _atomic_write_file(output_path: str | Path, write_fn: Any) -> Path:
+    """Atomically write a text file via a sibling .tmp file, fsync, and os.replace."""
     path = Path(output_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
+    tmp_path = path.with_name(f"{path.name}.tmp.{os.getpid()}")
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            write_fn(f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+    return path
+
+
+def export_predictions_jsonl(records: list[dict[str, Any]], output_path: str | Path) -> Path:
+    """Atomically export per-sentence evaluation predictions and diagnostics to JSONL."""
+    def _write(f: Any) -> None:
         for record in records:
             f.write(json.dumps(record, ensure_ascii=False) + "\n")
-    return path
+
+    return _atomic_write_file(output_path, _write)
 
 
 def export_metrics_json(summary: dict[str, Any], output_path: str | Path) -> Path:
-    """Export corpus evaluation metrics and SacreBLEU signatures to JSON."""
-    path = Path(output_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
+    """Atomically export corpus evaluation metrics and SacreBLEU signatures to JSON."""
+    def _write(f: Any) -> None:
         json.dump(summary, f, indent=2, ensure_ascii=False)
-    return path
+
+    return _atomic_write_file(output_path, _write)
 
 
 def evaluate_condition(
@@ -407,7 +426,7 @@ def evaluate_condition(
         src_texts.append(src_nfc)
         ref_texts.append(ref_nfc)
         src_id_lists.append(src_ids)
-        src_token_counts.append(len(src_ids))
+        src_token_counts.append(sum(1 for t in src_ids if t not in special_ids))
 
     num_samples = len(pairs)
     batch_size = max(1, int(eval_cfg.batch_size))
