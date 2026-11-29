@@ -295,8 +295,8 @@ def test_compute_tokenizer_fingerprint_determinism(tmp_path: Path) -> None:
 
 
 def test_same_vocab_size_different_mapping_distinct_fingerprints(tmp_path: Path) -> None:
-    """Two vocab_size=500 tokenizers with different token-ID mappings must have distinct fingerprints."""
-    cfg = TokenizerConfig(vocab_sizes=[500], min_frequency=1)
+    """Two vocab_size=350 tokenizers with different token-ID mappings must have distinct fingerprints."""
+    cfg = TokenizerConfig(vocab_sizes=[350], min_frequency=1)
 
     corpus_a = [
         f"alpha beta gamma delta sentence {i} नमस्ते दुनिया" for i in range(40)
@@ -307,14 +307,14 @@ def test_same_vocab_size_different_mapping_distinct_fingerprints(tmp_path: Path)
 
     dir_a = tmp_path / "tok_a"
     dir_b = tmp_path / "tok_b"
-    train_bpe_tokenizer(texts=corpus_a, vocab_size=500, output_dir=dir_a, cfg=cfg)
-    train_bpe_tokenizer(texts=corpus_b, vocab_size=500, output_dir=dir_b, cfg=cfg)
+    train_bpe_tokenizer(texts=corpus_a, vocab_size=350, output_dir=dir_a, cfg=cfg)
+    train_bpe_tokenizer(texts=corpus_b, vocab_size=350, output_dir=dir_b, cfg=cfg)
 
     tok_a = SubwordTokenizer(dir_a)
     tok_b = SubwordTokenizer(dir_b)
 
-    assert tok_a.vocab_size == 500
-    assert tok_b.vocab_size == 500
+    assert tok_a.vocab_size == 350
+    assert tok_b.vocab_size == 350
     assert tok_a.vocab != tok_b.vocab
     assert tok_a.fingerprint != tok_b.fingerprint
 

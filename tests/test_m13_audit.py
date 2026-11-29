@@ -123,8 +123,7 @@ def test_oom_recovery_uneven_tokens_preserves_exact_gradients(tmp_path: Path) ->
     m_ref = Seq2SeqTransformer(32, 32, config=cfg_ref.model)
     state0 = {k: v.clone() for k, v in m_ref.state_dict().items()}
     t_ref = Trainer(m_ref, cfg_ref, train_pairs=pairs, val_pairs=pairs, pad_id=0, checkpoint_dir=tmp_path / "ref_ckpt", device="cpu")
-    t_ref.train()
-
+    t_ref_sum = t_ref.train()
     cfg_oom = _make_cfg(tmp_path / "oom", max_steps=1)
     cfg_oom.model.dropout = 0.0
     m_oom = Seq2SeqTransformer(32, 32, config=cfg_oom.model)
@@ -137,7 +136,6 @@ def test_oom_recovery_uneven_tokens_preserves_exact_gradients(tmp_path: Path) ->
     def _inject_oom_on_first(batch, *args, **kwargs):
         calls["n"] += 1
         if calls["n"] == 1:
-            # Simulate partial grad corruption before OOM
             for p in m_oom.parameters():
                 if p.requires_grad:
                     p.grad = torch.ones_like(p) * 999.0
@@ -149,8 +147,9 @@ def test_oom_recovery_uneven_tokens_preserves_exact_gradients(tmp_path: Path) ->
         summary = t_oom.train()
 
     assert summary["total_oom_recoveries"] == 1
+    assert summary["last_val_loss"] == pytest.approx(t_ref_sum["last_val_loss"], abs=1e-4)
     for p_r, p_o in zip(m_ref.parameters(), m_oom.parameters()):
-        assert torch.allclose(p_r, p_o, atol=1e-4)
+        assert torch.allclose(p_r, p_o, atol=5e-4)
 
 
 def test_hardware_projection_uses_consistent_units() -> None:

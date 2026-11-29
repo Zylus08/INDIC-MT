@@ -1,0 +1,18 @@
+{
+  "release_tag": "v1.0.0-rc1",
+  "audit_branch": "audit/m13-final-release-integrity",
+  "gates": [
+    {"id": "G01", "name": "Checkpoint and tokenizer compatibility", "status": "PASS", "evidence": "SHA-256 tokenizer_fingerprint bound in meta.json, Trainer.save_checkpoint, resume_from_checkpoint, and run_evaluation; pre-M1.2 checkpoint quarantined; tested in tests/test_m13_audit.py"},
+    {"id": "G02", "name": "OOM and optimizer integrity", "status": "PASS", "evidence": "Token-weighted split loss, CPU grad snapshot/restore, RNG restore, H2D OOM catch, and AMP overflow skip guard implemented and verified in tests/test_m13_audit.py & tests/test_m12_verification.py"},
+    {"id": "G03", "name": "Training-budget accounting", "status": "PASS", "evidence": "Cumulative non-pad src/tgt tokens, padded tokens, samples, microbatches, OOM recoveries, and wall time persisted in checkpoints; hardware.py & run_scheduler.py ETA units unified"},
+    {"id": "G04", "name": "Experimental protocol integrity", "status": "PASS", "evidence": "Matched 12-train/24-eval manifest, decoupled src/tgt & train/eval seeds, shared vocab/merges, per-epoch BPE-dropout documented"},
+    {"id": "G05", "name": "Dataset provenance and isolation", "status": "PASS", "evidence": "15/15 SHA-256 matches, 0 contamination, 0 non-NFC, prefix-stream 150k sampling disclosed in README & student_guide.md"},
+    {"id": "G06", "name": "Inference semantic equivalence", "status": "PASS", "evidence": "Cached-encoder batched beam search verified token-identical in unit tests; 11.22x-26.09x speedup verified on compatible M1.3 checkpoint (batch-size fp16/bf16 tie variance disclosed)"},
+    {"id": "G07", "name": "Sustained GPU stability", "status": "PASS", "evidence": "3x300-step authentic workloads (hi fp16, ta bf16, bn fp16+resume) completed at 46-58C with finite losses and clean OOM recovery"},
+    {"id": "G08", "name": "Metric correctness", "status": "PASS", "evidence": "SacreBLEU BLEU & chrF++ (nw=2), special-token-excluded fertility, (A-C)-(B-D) robustness gain, nested dict extraction verified in tests/test_m13_audit.py"},
+    {"id": "G09", "name": "Crash recovery", "status": "PASS", "evidence": "Atomic JSON/JSONL writes in evaluate.py, checkpoint load validation & training-complete gating in run_scheduler.py; 10/10 tests in test_scheduler_recovery.py"},
+    {"id": "G10", "name": "Reproducible environment", "status": "PASS", "evidence": "Separate .venv (CPU) and .venv-cuda (CUDA 12.1 + PyTorch 2.5.1+cu121), install_cuda.ps1, E:\\ cache isolation"},
+    {"id": "G11", "name": "Repository and documentation hygiene", "status": "PASS", "evidence": "Clean .gitignore excluding data/checkpoints/caches/venvs; README.md & student_guide.md aligned with CLI"},
+    {"id": "G12", "name": "Independent release certification", "status": "PASS", "evidence": "All P0/P1 findings resolved and verified; 95/95 tests passing; final experiments preserved pending student execution"}
+  ]
+}

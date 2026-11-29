@@ -1,0 +1,32 @@
+{
+  "generated_at": "2026-11-29",
+  "basis": "Unit-consistent projections using Wave C sustained steps/sec (1.468-3.482 steps/sec) and 5.0569 sent/sec FLORES dev evaluation throughput",
+  "inference_throughput_sent_per_sec": 5.0569,
+  "eval_hours_per_1012_devtest": 0.0556,
+  "scenarios": {
+    "conservative_fp16_4096x2_plus15pct": {
+      "steps_per_sec": 1.468,
+      "overhead_multiplier": 1.15,
+      "pilot_12T_24E_hours": 6.56,
+      "full_scope1_2T_4E_hours": 8.91,
+      "full_scope2_6T_12E_hours": 26.74,
+      "full_scope3_12T_24E_hours": 53.48
+    },
+    "expected_fp16_4096x2_plus8pct": {
+      "steps_per_sec": 1.504,
+      "overhead_multiplier": 1.08,
+      "pilot_12T_24E_hours": 6.12,
+      "full_scope1_2T_4E_hours": 8.21,
+      "full_scope2_6T_12E_hours": 24.63,
+      "full_scope3_12T_24E_hours": 49.26
+    },
+    "optimistic_bf16_8192x1_plus5pct": {
+      "steps_per_sec": 3.482,
+      "overhead_multiplier": 1.05,
+      "pilot_12T_24E_hours": 3.09,
+      "full_scope1_2T_4E_hours": 3.57,
+      "full_scope2_6T_12E_hours": 10.72,
+      "full_scope3_12T_24E_hours": 21.44
+    }
+  }
+}
