@@ -687,8 +687,12 @@ class Trainer:
                     if self.device.type == "cuda" and torch.cuda.is_available()
                     else None
                 )
+                # Only snapshot gradients to CPU when already inside an active OOM split;
+                # proactive cloning on every accumulated microbatch exhausts Windows commit memory.
                 grad_snapshot = (
-                    None if allow_zero_grad else self._snapshot_grads_cpu()
+                    self._snapshot_grads_cpu()
+                    if (not allow_zero_grad and split_divisor > 1)
+                    else None
                 )
                 oom_exc: BaseException | None = None
                 try:
@@ -700,7 +704,11 @@ class Trainer:
                     del grad_snapshot
                     continue
                 except Exception as exc:
-                    if not _is_cuda_oom(exc) or batch_size <= 1:
+                    if (
+                        not _is_cuda_oom(exc)
+                        or batch_size <= 1
+                        or (not allow_zero_grad and grad_snapshot is None)
+                    ):
                         raise
                     oom_exc = exc
 
