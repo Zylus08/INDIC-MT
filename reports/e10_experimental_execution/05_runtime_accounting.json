@@ -1,0 +1,14 @@
+{
+  "status": "READY_FOR_AUTHORIZED_EXECUTION",
+  "actual_assessed_gpu_hours_consumed": 0.0,
+  "completed_training_runs": 0,
+  "total_training_runs": 12,
+  "completed_evaluation_runs": 0,
+  "total_evaluation_runs": 24,
+  "projected_hours_from_m13_sustained_benchmarks": {
+    "pilot_12T_24E": {"conservative": 6.56, "expected": 6.12, "optimistic": 3.09},
+    "full_scope1_2T_4E": {"conservative": 8.91, "expected": 8.21, "optimistic": 3.57},
+    "full_scope2_6T_12E": {"conservative": 26.74, "expected": 24.63, "optimistic": 10.72},
+    "full_scope3_12T_24E": {"conservative": 53.48, "expected": 49.26, "optimistic": 21.44}
+  }
+}

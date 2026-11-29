@@ -1,0 +1,54 @@
+{
+  "release_tag": "v1.0.0-rc1",
+  "dataset_files_verified": 15,
+  "files": {
+    "reports/e10_experimental_execution/00_execution_preflight.md": {
+      "bytes": 1600,
+      "sha256": "a918ac27a1836d06fda6b2d5f1955f2db80d33da4e503a74660e07d5495303ea"
+    },
+    "reports/e10_experimental_execution/01_execution_plan.md": {
+      "bytes": 1603,
+      "sha256": "e21b4a4c8478c02ae3920625c291680fabcc577ef869d808e40d3e6efb20f4bd"
+    },
+    "reports/e10_experimental_execution/02_experiment_progress.json": {
+      "bytes": 64054,
+      "sha256": "6af70ec714b7e03fb9b5e0234c66754d7add2f2f7ba297dfb822dc6dc9127f49"
+    },
+    "reports/e10_experimental_execution/03_pilot_execution_summary.md": {
+      "bytes": 442,
+      "sha256": "73aac932d4dec712400b656d3fe4719182db58f96c4ca91866e4ffb7c1dfbc9f"
+    },
+    "reports/e10_experimental_execution/04_full_execution_summary.md": {
+      "bytes": 376,
+      "sha256": "dacb40fb77799441f2f0a19210574a6cc1958fa97f04cb5923417ae8e9b269ff"
+    },
+    "reports/e10_experimental_execution/05_runtime_accounting.json": {
+      "bytes": 630,
+      "sha256": "38bbcc851af1272d943edbb3ac01797b2c431bdf06612abf2a7809b857cd8543"
+    },
+    "reports/e10_experimental_execution/06_training_quality_audit.md": {
+      "bytes": 453,
+      "sha256": "174abcc0758ab0719c14c30569c7733a7ce95830070a55bffe4789b65c258ef7"
+    },
+    "reports/e10_experimental_execution/07_artifact_integrity_report.md": {
+      "bytes": 638,
+      "sha256": "227df9b8d1d7d427709b0204ae847892d7360bb702c66b4409e7939455bbd810"
+    },
+    "reports/e10_experimental_execution/08_metrics_verification.md": {
+      "bytes": 653,
+      "sha256": "2c17d6cdc547eef7d27431ce54c8bc0e67f312fbaf9d8554d3aef7e5466ed6d5"
+    },
+    "reports/e10_experimental_execution/09_experimental_limitations.md": {
+      "bytes": 984,
+      "sha256": "e227611a7b60c79d55aab8f8baf4eba083135b300664f0156676f70d2990f292"
+    },
+    "reports/e10_experimental_execution/10_student_analysis_guide.md": {
+      "bytes": 1244,
+      "sha256": "5aa5b07c51e5981544bd534468b4a533a39658ea9e26a93779b53c7ae21ef013"
+    },
+    "reports/e10_experimental_execution/11_final_execution_verdict.md": {
+      "bytes": 541,
+      "sha256": "01ab08e26ada2f4fe3b3938fa58d8e580a9d5ebe64a8a2a7a3d4e97c1c92927c"
+    }
+  }
+}
