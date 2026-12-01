@@ -1,10 +1,9 @@
-# E1.0 Final Execution Verdict
+# E1.1 Final Execution Verdict
 
-**Classification:** `READY FOR AUTHORIZED EXECUTION`
+**Classification:** `FULL MATRIX PARTIALLY COMPLETED`
 
-- **Training configurations completed:** `0 / 12` (`pilot`), `0 / 12` (`full`)
-- **Evaluation configurations completed:** `0 / 24` (`pilot`), `0 / 24` (`full`)
-- **Fully verified matched experimental groups:** `0 / 6`
-- **Actual assessed GPU-hours consumed:** `0.00 h`
-
-All 15 Phase E1.0-A preflight checks passed on frozen release `v1.0.0-rc1` (`a23e1a02bb611c6c48b0a108897dcfa34140067a`). Final assessed experiments await authorized student initiation.
+- **Training configurations completed:** `2 / 12` (`hi v8000` canonical & BPE-dropout; `pilot` skipped per E1.1 directive)
+- **Evaluation configurations completed:** `4 / 24` (`hi v8000` `condA`–`condD` on FLORES-200 `devtest`)
+- **Fully verified matched experimental groups:** `1 / 6` (`hi v8000`)
+- **Failed or incomplete configurations:** `0`
+- **Actual GPU-hours consumed (`hi v8000`):** `2.50 h` canonical + `14.41 h` wall (`bpe_dropout`, includes overnight sleep/resume) + `~0.13 h` evals.

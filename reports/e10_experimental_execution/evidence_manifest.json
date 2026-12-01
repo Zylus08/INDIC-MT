@@ -1,6 +1,6 @@
 {
   "release_tag": "v1.0.0-rc1",
-  "dataset_files_verified": 15,
+  "patch_commit": "4edff5a5a1fb957d39e4d4338ae2cdd13512581a",
   "files": {
     "reports/e10_experimental_execution/00_execution_preflight.md": {
       "bytes": 1600,
@@ -11,20 +11,20 @@
       "sha256": "e21b4a4c8478c02ae3920625c291680fabcc577ef869d808e40d3e6efb20f4bd"
     },
     "reports/e10_experimental_execution/02_experiment_progress.json": {
-      "bytes": 64054,
-      "sha256": "6af70ec714b7e03fb9b5e0234c66754d7add2f2f7ba297dfb822dc6dc9127f49"
+      "bytes": 65104,
+      "sha256": "413ff3693422d0d3a2d3d21b92841b2865a52adab29d1d096d222eda1d0e5839"
     },
     "reports/e10_experimental_execution/03_pilot_execution_summary.md": {
-      "bytes": 442,
-      "sha256": "73aac932d4dec712400b656d3fe4719182db58f96c4ca91866e4ffb7c1dfbc9f"
+      "bytes": 731,
+      "sha256": "ed88b18bf80b99818acf9127f0c9beb4da768ba94a5af56600846a919e99f92f"
     },
     "reports/e10_experimental_execution/04_full_execution_summary.md": {
-      "bytes": 376,
-      "sha256": "dacb40fb77799441f2f0a19210574a6cc1958fa97f04cb5923417ae8e9b269ff"
+      "bytes": 1833,
+      "sha256": "08be281bf9735a87aaa12e16c0d04548744674e7cb75b1c229f6e12efb6a129e"
     },
     "reports/e10_experimental_execution/05_runtime_accounting.json": {
-      "bytes": 630,
-      "sha256": "38bbcc851af1272d943edbb3ac01797b2c431bdf06612abf2a7809b857cd8543"
+      "bytes": 597,
+      "sha256": "63aad6621f5ca43b8934842c1956dd034c073a3447cf472e7e9d51bb90bc2a4d"
     },
     "reports/e10_experimental_execution/06_training_quality_audit.md": {
       "bytes": 453,
@@ -47,8 +47,8 @@
       "sha256": "5aa5b07c51e5981544bd534468b4a533a39658ea9e26a93779b53c7ae21ef013"
     },
     "reports/e10_experimental_execution/11_final_execution_verdict.md": {
-      "bytes": 541,
-      "sha256": "01ab08e26ada2f4fe3b3938fa58d8e580a9d5ebe64a8a2a7a3d4e97c1c92927c"
+      "bytes": 669,
+      "sha256": "3aa4e480ca78843527bd94907b236fc9f161e94f06095d83daa04adc0a3ef7af"
     }
   }
 }

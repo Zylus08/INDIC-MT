@@ -1,0 +1,157 @@
+{
+  "tokenizer_fingerprint": "10aae9eb620c8845307047750976e47e27e6c7a4b0d90e8f88eae83aa4136b3c",
+  "training": {
+    "full_hi_v8000_canonical_s42": {
+      "best_pt_sha256": "a8502c70620879f67c75a8ca3bb62e8ae34f291d42d025f64ce23a1d531f26f0",
+      "best_pt_mb": 86.98,
+      "step": 20000,
+      "final_train_loss": 3.802975,
+      "best_val_loss": 3.525885,
+      "best_val_ppl": 33.9838,
+      "non_pad_src_tokens": 71822882,
+      "non_pad_tgt_tokens": 71031275,
+      "padded_tokens": 14583257,
+      "samples_processed": 2494486,
+      "oom_recoveries": 0,
+      "amp_overflow_skips": 5,
+      "wall_sec": 8992.01162,
+      "peak_gpu_mem_mb": 928.85
+    },
+    "full_hi_v8000_bpe_dropout_s42": {
+      "best_pt_sha256": "52e35d084c7dcff8275f6f8cdd311a8d32e5a3208c62b399f5a800d3ded86fdd",
+      "best_pt_mb": 86.98,
+      "step": 20000,
+      "final_train_loss": 4.316727,
+      "best_val_loss": 3.778714,
+      "best_val_ppl": 43.7597,
+      "non_pad_src_tokens": 81976570,
+      "non_pad_tgt_tokens": 82253919,
+      "padded_tokens": 17532763,
+      "samples_processed": 2445610,
+      "oom_recoveries": 0,
+      "amp_overflow_skips": 5,
+      "wall_sec": 51883.902438,
+      "peak_gpu_mem_mb": 928.98
+    }
+  },
+  "bleu": {
+    "A": 5.063926296319204,
+    "B": 3.52512067745581,
+    "C": 3.5223729751785307,
+    "D": 3.0419088136044246
+  },
+  "chrfpp": {
+    "A": 25.03399796314718,
+    "B": 21.718616209630298,
+    "C": 22.159477797747943,
+    "D": 20.560630229183012
+  },
+  "src_fertility": {
+    "A": 1.7732523629058035,
+    "B": 1.7732523629058035,
+    "C": 2.0468471759280398,
+    "D": 2.0468471759280398
+  },
+  "bleu_comparisons": {
+    "training_effect": -1.5388056188633943,
+    "canonical_robustness_loss": 1.5415533211406736,
+    "stochastic_robustness_loss": 0.48321186385138537,
+    "robustness_gain": 1.0583414572892882
+  },
+  "chrfpp_comparisons": {
+    "training_effect": -3.3153817535168812,
+    "canonical_robustness_loss": 2.874520165399236,
+    "stochastic_robustness_loss": 1.157985980447286,
+    "robustness_gain": 1.71653418495195
+  },
+  "paired_bootstrap_ci": {
+    "bleu_B_vs_A": {
+      "mean_diff": -1.36353642791454,
+      "ci_low": -1.6056454546244627,
+      "ci_high": -1.1153419766940937,
+      "p_value": 0.0,
+      "metadata": {
+        "n_samples": 1012,
+        "n_resamples": 1000,
+        "alpha": 0.05,
+        "seed": 42,
+        "uncertainty_scope": "test_set_sampling_only",
+        "warning": "Sentence-level bootstrap CI measures test-set sampling uncertainty and is NOT a substitute for multi-seed training variance."
+      }
+    },
+    "bleu_C_vs_A": {
+      "mean_diff": -1.1633808200308255,
+      "ci_low": -1.4055640476966877,
+      "ci_high": -0.9423888371907189,
+      "p_value": 0.0,
+      "metadata": {
+        "n_samples": 1012,
+        "n_resamples": 1000,
+        "alpha": 0.05,
+        "seed": 42,
+        "uncertainty_scope": "test_set_sampling_only",
+        "warning": "Sentence-level bootstrap CI measures test-set sampling uncertainty and is NOT a substitute for multi-seed training variance."
+      }
+    },
+    "bleu_D_vs_B": {
+      "mean_diff": -0.29385272846767346,
+      "ci_low": -0.45517348616512254,
+      "ci_high": -0.12425714447736579,
+      "p_value": 0.0,
+      "metadata": {
+        "n_samples": 1012,
+        "n_resamples": 1000,
+        "alpha": 0.05,
+        "seed": 42,
+        "uncertainty_scope": "test_set_sampling_only",
+        "warning": "Sentence-level bootstrap CI measures test-set sampling uncertainty and is NOT a substitute for multi-seed training variance."
+      }
+    },
+    "chrf_B_vs_A": {
+      "mean_diff": -3.294191037767797,
+      "ci_low": -3.713037016578615,
+      "ci_high": -2.900652917187504,
+      "p_value": 0.0,
+      "metadata": {
+        "n_samples": 1012,
+        "n_resamples": 1000,
+        "alpha": 0.05,
+        "seed": 42,
+        "uncertainty_scope": "test_set_sampling_only",
+        "warning": "Sentence-level bootstrap CI measures test-set sampling uncertainty and is NOT a substitute for multi-seed training variance."
+      }
+    },
+    "chrf_C_vs_A": {
+      "mean_diff": -2.770725114321977,
+      "ci_low": -3.1469609030568373,
+      "ci_high": -2.3730035588151996,
+      "p_value": 0.0,
+      "metadata": {
+        "n_samples": 1012,
+        "n_resamples": 1000,
+        "alpha": 0.05,
+        "seed": 42,
+        "uncertainty_scope": "test_set_sampling_only",
+        "warning": "Sentence-level bootstrap CI measures test-set sampling uncertainty and is NOT a substitute for multi-seed training variance."
+      }
+    },
+    "chrf_D_vs_B": {
+      "mean_diff": -1.107762718147129,
+      "ci_low": -1.4383811327999927,
+      "ci_high": -0.7909301760265863,
+      "p_value": 0.0,
+      "metadata": {
+        "n_samples": 1012,
+        "n_resamples": 1000,
+        "alpha": 0.05,
+        "seed": 42,
+        "uncertainty_scope": "test_set_sampling_only",
+        "warning": "Sentence-level bootstrap CI measures test-set sampling uncertainty and is NOT a substitute for multi-seed training variance."
+      }
+    }
+  },
+  "signatures": {
+    "bleu": "nrefs:1|case:mixed|eff:no|tok:13a|smooth:exp|version:2.6.0",
+    "chrfpp": "nrefs:1|case:mixed|eff:yes|nc:6|nw:2|space:no|version:2.6.0"
+  }
+}

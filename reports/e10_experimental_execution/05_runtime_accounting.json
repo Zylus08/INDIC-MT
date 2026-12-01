@@ -1,14 +1,20 @@
 {
-  "status": "READY_FOR_AUTHORIZED_EXECUTION",
-  "actual_assessed_gpu_hours_consumed": 0.0,
-  "completed_training_runs": 0,
+  "status": "FULL_MATRIX_PARTIALLY_COMPLETED",
+  "completed_training_runs": 2,
   "total_training_runs": 12,
-  "completed_evaluation_runs": 0,
+  "completed_evaluation_runs": 4,
   "total_evaluation_runs": 24,
-  "projected_hours_from_m13_sustained_benchmarks": {
-    "pilot_12T_24E": {"conservative": 6.56, "expected": 6.12, "optimistic": 3.09},
-    "full_scope1_2T_4E": {"conservative": 8.91, "expected": 8.21, "optimistic": 3.57},
-    "full_scope2_6T_12E": {"conservative": 26.74, "expected": 24.63, "optimistic": 10.72},
-    "full_scope3_12T_24E": {"conservative": 53.48, "expected": 49.26, "optimistic": 21.44}
+  "verified_matched_groups": 1,
+  "total_matched_groups": 6,
+  "hi_v8000_actual_runtime": {
+    "canonical_wall_sec": 8992.01,
+    "canonical_hours": 2.50,
+    "bpe_dropout_wall_sec_incl_sleep": 51883.90,
+    "bpe_dropout_hours_incl_sleep": 14.41
+  },
+  "recalculated_remaining_5_groups_projection": {
+    "basis": "2.50h canonical + ~3.10h active BPE-dropout + 0.13h eval = ~5.73h active per group (or ~8.21h conservative)",
+    "per_group_hours": {"optimistic": 5.73, "expected": 7.0, "conservative": 8.91},
+    "remaining_5_groups_hours": {"optimistic": 28.65, "expected": 35.0, "conservative": 44.55}
   }
 }
